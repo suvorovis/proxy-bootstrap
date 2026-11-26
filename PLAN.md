@@ -48,8 +48,9 @@ A-запись без CDN-проксирования); на выходе — г�
 ### Статус проверок
 
 - **Выполнено (TDD Red → Green → Review → Simplifier/Readability → Green):**
+  - `deploy_proxy.py` вынесен в отдельный Python-файл, `deploy-proxy.sh` — тонкая Bash-обёртка.
   - `bash -n ./deploy-proxy.sh` — OK.
-  - `python3 -m py_compile ./test_deploy.py ./integration_check.py` — OK.
+  - `python3 -m py_compile ./deploy_proxy.py ./test_deploy.py ./integration_check.py` — OK.
   - `python3 -m unittest discover -s . -p 'test_*.py' -v` — 43 теста, OK.
   - Отдельные проходы ревью дефектов и читаемости выполнены, все Critical,
     Important и Minor замечания закрыты.

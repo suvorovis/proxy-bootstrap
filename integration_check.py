@@ -1,5 +1,6 @@
 """Run only in a disposable Linux container; never on an existing server."""
 import copy
+import importlib.util
 import json
 import os
 import pathlib
@@ -11,13 +12,12 @@ import struct
 import subprocess
 import tarfile
 import time
-import types
 import uuid
 
 assert pathlib.Path('/.dockerenv').exists(), 'This check is container-only'
-source = pathlib.Path('/work/deploy-proxy.sh').read_text().split("<<'PROXY_PYTHON'\n", 1)[1].rsplit('\nPROXY_PYTHON', 1)[0]
-m = types.ModuleType('bootstrap')
-exec(compile(source, 'deploy-proxy.sh', 'exec'), m.__dict__)
+spec = importlib.util.spec_from_file_location('bootstrap', '/work/deploy_proxy.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
 archive = pathlib.Path('/work/research/x-ui-linux-arm64.tar.gz')
 m.verify_digest(archive.read_bytes(), m.ARCHIVE_HASHES['arm64'])
 with tarfile.open(archive) as bundle:

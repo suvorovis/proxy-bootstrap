@@ -1,5 +1,6 @@
 import contextlib
 import hashlib
+import importlib.util
 import io
 import ipaddress
 import json
@@ -16,14 +17,16 @@ from unittest import mock
 
 ROOT = pathlib.Path(__file__).parent
 SCRIPT = ROOT / 'deploy-proxy.sh'
+PYTHON_SCRIPT = ROOT / 'deploy_proxy.py'
 
 
 class DeployTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(SCRIPT.is_file(), 'deployment script is not implemented')
-        source = SCRIPT.read_text().split("<<'PROXY_PYTHON'\n", 1)[1].rsplit('\nPROXY_PYTHON', 1)[0]
-        self.module = types.ModuleType('proxy_deploy')
-        exec(compile(source, str(SCRIPT), 'exec'), self.module.__dict__)
+        self.assertTrue(SCRIPT.is_file(), 'wrapper script is missing')
+        self.assertTrue(PYTHON_SCRIPT.is_file(), 'deploy_proxy.py is not implemented')
+        spec = importlib.util.spec_from_file_location('proxy_deploy', PYTHON_SCRIPT)
+        self.module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.module)
 
     def options(self, *extra):
         return self.module.parse_args(['root@example.com', '--domain', 'node.example.com', *extra])
@@ -33,11 +36,13 @@ class DeployTests(unittest.TestCase):
             self.module.parse_args(argv)
 
     def test_help_does_not_connect(self):
-        result = subprocess.run(['bash', str(SCRIPT), '--help'], capture_output=True, text=True)
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('--domain', result.stdout)
-        self.assertIn('--email', result.stdout)
-        self.assertIn('--nginx-port', result.stdout)
+        for cmd in (['bash', str(SCRIPT), '--help'], ['python3', str(PYTHON_SCRIPT), '--help']):
+            with self.subTest(cmd=cmd):
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn('--domain', result.stdout)
+                self.assertIn('--email', result.stdout)
+                self.assertIn('--nginx-port', result.stdout)
 
     def test_rejects_invalid_options_before_connecting(self):
         self.assert_parse_fails(['root@example.com'])
@@ -209,7 +214,7 @@ class DeployTests(unittest.TestCase):
             self.assertEqual((self.module.SITE_DIR / 'index.html').stat().st_mode & 0o777, 0o644)
 
     def test_remote_main_uses_world_readable_umask_so_certbot_webroot_works(self):
-        source = SCRIPT.read_text()
+        source = PYTHON_SCRIPT.read_text()
         self.assertNotIn('os.umask(0o077)', source)
         self.assertIn('os.umask(0o022)', source)
 
@@ -350,23 +355,24 @@ class DeployTests(unittest.TestCase):
         self.assertIn('StrictHostKeyChecking=yes', command)
         self.assertIn('PreferredAuthentications=publickey', command)
 
-    def test_sudo_phase_uses_terminal_even_when_python_stdin_is_a_heredoc(self):
+    def test_sudo_phase_uses_terminal(self):
         remote = self.module.SSHRemote(self.options(), '/tmp/controller')
-        remote.remote_script = '/tmp/proxy-bootstrap.test/deploy.sh'
+        remote.remote_script = '/tmp/proxy-bootstrap.test/deploy_proxy.py'
         remote.payload = 'safe-payload'
         with mock.patch.object(self.module, 'run') as command:
             remote.phase('prepare')
         self.assertTrue(command.call_args.kwargs.get('terminal'))
         self.assertFalse(command.call_args.kwargs.get('capture', False))
+        self.assertTrue(command.call_args.args[0][-1].startswith('sudo -- python3 '))
 
     def test_root_bootstrap_does_not_require_sudo(self):
         remote = self.module.SSHRemote(self.options(), '/tmp/controller')
-        remote.remote_script = '/tmp/proxy-bootstrap.test/deploy.sh'
+        remote.remote_script = '/tmp/proxy-bootstrap.test/deploy_proxy.py'
         remote.bootstrap_is_root = True
         remote.payload = 'safe-payload'
         with mock.patch.object(self.module, 'run') as command:
             remote.phase('prepare')
-        self.assertTrue(command.call_args.args[0][-1].startswith('bash '))
+        self.assertTrue(command.call_args.args[0][-1].startswith('python3 '))
 
     def test_existing_target_user_is_rejected_without_changes(self):
         with mock.patch.object(pwd, 'getpwnam', return_value=object()):
@@ -450,7 +456,7 @@ class DeployTests(unittest.TestCase):
     def test_remote_prepare_executes_phases_in_order(self):
         with tempfile.TemporaryDirectory() as directory:
             self.module.STATE_DIR = pathlib.Path(directory) / 'state'
-            self.module.INSTALLED_SCRIPT = str(pathlib.Path(directory) / 'libexec/deploy.sh')
+            self.module.INSTALLED_SCRIPT = str(pathlib.Path(directory) / 'libexec/deploy_proxy.py')
             options = vars(self.options()).copy()
             options.update(public_host='node.example.com', listen_ip='10.0.0.8', old_port=22)
             order = mock.Mock()
@@ -461,7 +467,6 @@ class DeployTests(unittest.TestCase):
                  mock.patch.object(self.module, 'install_panel', order.panel), \
                  mock.patch.object(self.module, 'enable_bbr', order.bbr), \
                  mock.patch.object(self.module, 'configure_ssh_and_firewall', order.network), \
-                 mock.patch.dict(os.environ, {'PROXY_BOOTSTRAP_SCRIPT': str(SCRIPT)}), \
                  contextlib.redirect_stdout(io.StringIO()):
                 self.module.remote_prepare(options)
             self.assertEqual(

@@ -1,10 +1,10 @@
 # Развёртывание 3x-ui (VLESS + XHTTP + REALITY Self-Steal)
 
-Для запуска нужен только **deploy-proxy.sh**. Внутри — Bash-лаунчер и Python 3
-стандартной библиотеки; сторонние пакеты локально не требуются. На управляющей
-машине нужны `python3`, `ssh`, `ssh-keygen`. На новой VM — Ubuntu/Debian с
-systemd, Python 3, SSH и доступом к GitHub/apt/Let's Encrypt. Поддержаны `amd64`
-и `arm64`.
+Основная логика находится в **deploy_proxy.py** (Python 3 стандартной
+библиотеки, сторонние пакеты локально не требуются); **deploy-proxy.sh** —
+тонкая Bash-обёртка, вызывающая `deploy_proxy.py`. На управляющей машине нужны
+`python3`, `ssh`, `ssh-keygen`. На новой VM — Ubuntu/Debian с systemd, Python 3,
+SSH и доступом к GitHub/apt/Let's Encrypt. Поддержаны `amd64` и `arm64`.
 
 ## Перед запуском (DNS и фаервол провайдера)
 
@@ -170,7 +170,7 @@ sudo bash /var/lib/proxy-bootstrap/rollback.sh
 
 ```bash
 bash -n ./deploy-proxy.sh
-python3 -m py_compile ./test_deploy.py ./integration_check.py
+python3 -m py_compile ./deploy_proxy.py ./test_deploy.py ./integration_check.py
 python3 -m unittest discover -s . -p 'test_*.py' -v
 ```
 
