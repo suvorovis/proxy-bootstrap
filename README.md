@@ -1,0 +1,190 @@
+# Развёртывание 3x-ui (VLESS + XHTTP + REALITY Self-Steal)
+
+Для запуска нужен только **deploy-proxy.sh**. Внутри — Bash-лаунчер и Python 3
+стандартной библиотеки; сторонние пакеты локально не требуются. На управляющей
+машине нужны `python3`, `ssh`, `ssh-keygen`. На новой VM — Ubuntu/Debian с
+systemd, Python 3, SSH и доступом к GitHub/apt/Let's Encrypt. Поддержаны `amd64`
+и `arm64`.
+
+## Перед запуском (DNS и фаервол провайдера)
+
+1. Зарегистрируйте домен и создайте **A-запись** `ваш-домен → IP новой VM`.
+   Если DNS в Cloudflare — обязательно режим **DNS only (серое облако)**,
+   без проксирования CDN (иначе REALITY-рукопожатие не пройдёт).
+2. Во внешнем фаерволе провайдера (если включён) должны быть открыты TCP
+   `80` (выпуск и автопродление Let's Encrypt), `443` (VLESS/XHTTP/REALITY и
+   self-steal HTTPS) и выбранный новый SSH-порт (по умолчанию `2222`).
+
+## Запуск
+
+Из каталога со скриптом, для **новой** VM:
+
+```bash
+bash ./deploy-proxy.sh root@NEW_VM_IP --domain example.com --email you@example.com --port 22
+```
+
+Либо через существующий SSH alias (без `--email` certbot зарегистрируется без почты):
+
+```bash
+bash ./deploy-proxy.sh new-vps --domain example.com
+```
+
+Скрипт отказывается перезаписывать существующую установку 3x-ui и имеющиеся
+правила firewall (`nftables`/`iptables`/`ufw`). Это установщик для чистой VM.
+
+По умолчанию используется `~/.ssh/id_rsa` и публичный ключ `~/.ssh/id_rsa.pub`,
+создаётся **новый** пользователь `deploy`. Приватный ключ не копируется на VM.
+Если ключ с паролем, добавьте его в агент заранее (`ssh-add ~/.ssh/id_rsa`).
+
+Основные параметры:
+
+| Параметр | По умолчанию / назначение |
+|---|---|
+| `--domain` | **Обязательный.** DNS-домен с A-записью на IP VM (DNS-only) |
+| `--email` | Email для Let's Encrypt (опционально) |
+| `--port` | Начальный SSH-порт; без параметра — из SSH config |
+| `--ssh-port` | Новый SSH-порт, `2222` |
+| `--user` | Новый sudo-пользователь, `deploy`; существующий аккаунт не изменяется |
+| `--identity`, `--public-key` | Пути к SSH-ключу и публичному ключу |
+| `--ui-port` | Локальный loopback-порт панели 3x-ui (`2053`, только `127.0.0.1`) |
+| `--sub-port` | Локальный loopback-порт подписок 3x-ui (`2096`, только `127.0.0.1`) |
+| `--nginx-port` | Локальный loopback-порт HTTPS nginx для self-steal (`8443`, только `127.0.0.1`) |
+| `--name` | Префикс имени локального файла recovery credentials |
+| `--public-host` | Внешний адрес в ссылках VLESS; по умолчанию равен `--domain` |
+| `--skip-upgrade` | Пропустить `apt upgrade` (`apt update` выполняется всегда) |
+
+VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты SSH/UI/sub/nginx
+должны быть уникальны, в диапазоне `1024..65535` и не пересекаться с внутренними
+портами 3x-ui (`11111`, `62789`).
+
+## Архитектура и что выполняется
+
+Схема трафика на порту `443`:
+- **Клиент VLESS/XHTTP/REALITY → `:443` (Xray)** → VPN-туннель.
+- **Браузер / сканер / панель / подписки → `:443` (Xray REALITY) → `127.0.0.1:8443` (nginx TLS)** →
+  - `/` — многостраничный статический сайт-заглушка (Audio DSP & Studio Utilities, чистые HTML/CSS/JS без внешних CDN);
+  - `/<random-panel-path>/` → `127.0.0.1:2053` (панель 3x-ui);
+  - `/<random-sub-path>/` и `/<random-json-path>/` → `127.0.0.1:2096` (подписки 3x-ui).
+
+Этапы установки:
+
+1. **Preflight:** проверка чистой Ubuntu/Debian с systemd, свободных портов (`80`, `443`, `ui`, `sub`, `nginx`, `ssh`) и отсутствия конфликта с начальным SSH-портом.
+2. **Зависимости:** `apt update`/`upgrade` и установка `nginx`, `certbot`, `nftables`, `fail2ban`, `openssl`, `curl`, `python3-bcrypt`, `python3-systemd` и др. (под `umask 0022`, чтобы webroot-токены certbot были читаемы для nginx).
+3. **Пользователь:** создание нового sudo-пользователя с ключ-доступом и случайным sudo-паролем, проверка реального `sudo`.
+4. **Web-стек (self-steal):**
+   - раскладка статического сайта в `/var/www/site` (владелец `root:root`, права `0755`/`0644`);
+   - настройка nginx на порт `80` (`/.well-known/acme-challenge/` + `301` на HTTPS);
+   - выпуск сертификата Let's Encrypt (`certbot certonly --webroot`) и deploy-хук `/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh`;
+   - переключение nginx на итоговый конфиг: `80` (для `certbot renew`) + `127.0.0.1:8443 ssl http2` с `port_in_redirect off`, `ssl_protocols TLSv1.2 TLSv1.3`, `ssl_session_tickets off`, `X-Forwarded-Host` и проксированием скрытых путей панели и подписок.
+5. **3x-ui v3.6.0 + XHTTP/REALITY:**
+   - скачивание релиза с проверкой закреплённого SHA-256 (`amd64`/`arm64`), установка `/usr/bin/x-ui`;
+   - генерация новых X25519-ключей REALITY, пары VLESS encryption (`mlkem768x25519plus.native`, `600s` / `0rtt`), UUID, `shortId`, `xhttp_path` (`/api/<hex>`) и скрытых путей панели и подписок;
+   - создание inbound `VLESS XHTTP REALITY` на `:443`: `network: xhttp` (`mode: auto`), `security: reality`, `target: 127.0.0.1:8443`, `serverNames: [<domain>]`, `sniffing: ["http", "tls", "quic"]`, `Client.tgId: 0` (int64), `shareAddrStrategy: custom`;
+   - регистрация заготовки SOCKS5 outbound `upstream-proxy` с включённым правилом `YouTube → direct` и выключенным `tcp,udp → upstream-proxy`.
+6. **Сеть и безопасный SSH-переход:** включение BBR+fq, 10-минутный таймер отката, таблица `inet proxy_bootstrap` в `nftables` (открыты только `80`, `443` и SSH), независимая проверка SSH по ключу, закрытие root/паролей и старого порта, повторная проверка, запуск `fail2ban` и отключение отката.
+7. **Сквозная самопроверка:** проверка API 3x-ui, подписки (`Host: <domain>`), синтаксиса Xray, HTTPS-ответов `200` через `:443` для сайта, панели, обычной и JSON-подписки, а также реальный HTTPS-запрос (`https://example.com`) через временный локальный Xray-клиент `VLESS/XHTTP/REALITY`.
+
+## Что выводится после запуска
+
+Сразу после успешного прогона скрипт печатает и сохраняет локально в
+`~/.local/state/proxy-bootstrap/<name>-<target>.json` (права `600`) всё нужное
+для подключения:
+
+- **Decoy site:** `https://<domain>/`
+- **Panel URL (HTTPS на 443):** `https://<domain>/<random-panel-path>/`, логин и пароль
+- **Subscription URL (HTTPS на 443, скрытый путь):** `https://<domain>/<random-sub-path>/<sub_id>`
+- **Linux sudo password** (сохранён также в `/var/lib/proxy-bootstrap/state.json`, root only)
+
+> **Важно про клиент:** Xray 26.7.28 в 3x-ui v3.6.0 по умолчанию требует на
+> клиенте ядро **Xray-core ≥ 26.3.27** для REALITY и поддержку `xhttp` +
+> `mlkem768x25519plus`.
+
+## Учтённые особенности из практической настройки
+
+Эти проблемы были пойманы и воспроизведены на реальном сервере и теперь
+закрыты кодом и тестами установщика:
+
+1. **`Client.tgId` в 3x-ui v3.6.0 — строго `int64` (`0`), не `""`:** пустая строка
+   ломает парсинг JSON в Go (`cannot unmarshal string into Go struct field Client.tgId of type int64`)
+   при последующем добавлении/редактировании клиентов в панели.
+2. **`Target` в REALITY обязан быть `127.0.0.1:<nginx_port>`, а НЕ `<domain>:443`:**
+   указание `<domain>:443` создаёт бесконечную петлю Xray → Xray и мгновенно
+   роняет `xray` по OOM. При ручном редактировании инбаунда в UI следите, чтобы
+   `Target` оставался `127.0.0.1:8443`, а домен был только в `SNI`.
+3. **Без `ML-DSA-65` на Let's Encrypt ECDSA self-steal:** стандартная цепочка
+   ECDSA Let's Encrypt имеет длину ~3441 байт, а подпись ML-DSA-65 требует >3500
+   байт и падает на каждом рукопожатии с `hs.handshake() err: payload[0]: 11, padding: -103`.
+   Постквантовая защита сохраняется через `X25519MLKEM768` (TLS) и
+   `mlkem768x25519plus` (VLESS encryption).
+4. **Nginx за Xray (`127.0.0.1:8443`):**
+   - `port_in_redirect off;` — чтобы редиректы не подставляли `:8443`;
+   - `ssl_session_tickets off;` — для стабильности REALITY self-steal;
+   - `proxy_set_header X-Forwarded-Host $http_host;` — иначе `SubService` в 3x-ui
+     v3.6.0 берёт `X-Real-IP` (`127.0.0.1`) раньше `Host`;
+   - при `subDomain = <domain>` локальные запросы к `127.0.0.1:<sub_port>`
+     должны передавать `Host: <domain>`, иначе 3x-ui отвечает `403 Forbidden`;
+   - порт `80` сохраняется в итоговом конфиге nginx для автопродления `certbot renew`.
+5. **Опционально для реального IP клиента в панели:** при `xver: 0` панель видит
+   `127.0.0.1` (защитой от перебора служит длинный случайный `panel_path`). При
+   желании передавать реальный IP в логи и лимитер входа можно переключить
+   `xver: 1` в REALITY + `proxy_protocol` / `set_real_ip_from 127.0.0.1` в nginx.
+6. **Sniffing `["http", "tls", "quic"]`:** добавление `quic` позволяет правилу
+   `YouTube → direct` перехватывать и HTTP/3 (QUIC) трафик YouTube.
+7. **Права `/var/www/site` и `umask 0022`:** webroot принадлежит `root:root`
+   (`0755`/`0644`), а `remote_main` использует `umask 0022`, чтобы `certbot --webroot`
+   создавал читаемые для `www-data` challenge-файлы.
+
+## Необязательный исходящий SOCKS5-прокси (fail-closed)
+
+На новой VM создаётся outbound `upstream-proxy` с демонстрационными
+TEST-NET IP (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) и `CHANGE_ME_`
+credentials, а правило `tcp,udp → upstream-proxy` изначально выключено.
+
+Чтобы перевести весь трафик (кроме YouTube) строго на один фиксированный прокси
+без fallback на `direct`:
+
+1. В **Xray Settings → Outbounds → `upstream-proxy`** подставьте реальные IP,
+   порт, логин и пароль.
+2. В **Xray Settings → Routing** включите правило `tcp,udp → upstream-proxy` и
+   примените конфиг.
+3. Правило YouTube (`youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com` и др. → `direct`)
+   уже включено выше правила прокси. Если прокси упадёт — YouTube продолжит
+   работать напрямую, а остальной трафик остановится (в `direct` не утечёт).
+4. При необходимости добавьте дополнительные direct-домены в заготовку
+   `full:replace-me.invalid → direct` (выше правила прокси) и включите её.
+
+## Откат и восстановление
+
+Если SSH-переход не подтверждён, через 10 минут systemd-таймер
+`proxy-bootstrap-rollback.timer` восстановит исходный `sshd_config`, вернёт
+состояние `ssh.socket`/`ssh.service`, отключит `fail2ban` и удалит таблицу
+`inet proxy_bootstrap`. Ручной откат (до коммита):
+
+```bash
+sudo bash /var/lib/proxy-bootstrap/rollback.sh
+```
+
+Управление сервером после установки: `sudo x-ui`.
+
+## Проверки
+
+```bash
+bash -n ./deploy-proxy.sh
+python3 -m py_compile ./test_deploy.py ./integration_check.py
+python3 -m unittest discover -s . -p 'test_*.py' -v
+```
+
+Контейнерная интеграционная проверка (`integration_check.py` + `research/Dockerfile`,
+требует запущенный Docker daemon):
+
+```bash
+docker build -t proxy-bootstrap-check:local -f research/Dockerfile research
+docker run --rm --dns 1.1.1.1 --dns 8.8.8.8 --cap-add NET_ADMIN \
+  --network bridge -v "$PWD:/work:ro" proxy-bootstrap-check:local
+```
+
+В `integration_check.py` проверяются: реальный 3x-ui v3.6.0 + Xray, локальный
+nginx self-steal с ECDSA-сертификатом `<3500B`, создание второго клиента через
+`panel/api/clients/add` (`tgId: 0`), HTTPS `200` через `:443` для сайта/панели/подписок,
+реальный HTTPS через `VLESS + XHTTP + REALITY + mlkem768x25519plus`, fail-closed
+SOCKS5 для TCP/UDP и исключение YouTube → `direct`.

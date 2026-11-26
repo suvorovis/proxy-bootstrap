@@ -1,0 +1,16 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# macOS
+.DS_Store
+
+# Downloaded / extracted upstream 3x-ui research artifacts
+research/*.tar.gz
+research/3x-ui-*/
+research/release.json
+
+# Local runtime / credential outputs
+*.result
+state.json
