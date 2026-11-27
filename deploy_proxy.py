@@ -34,6 +34,7 @@ XUI_DIR = pathlib.Path('/usr/local/x-ui')
 CLI_PATH = pathlib.Path('/usr/bin/x-ui')
 DB_PATH = pathlib.Path('/etc/x-ui/x-ui.db')
 SITE_DIR = pathlib.Path('/var/www/site')
+CDN_SITE_DIR = pathlib.Path('/var/www/site-cdn')
 NGINX_SITES_AVAILABLE = pathlib.Path('/etc/nginx/sites-available')
 NGINX_SITES_ENABLED = pathlib.Path('/etc/nginx/sites-enabled')
 DEPLOY_HOOK_PATH = pathlib.Path('/etc/letsencrypt/renewal-hooks/deploy/reload-nginx.sh')
@@ -48,6 +49,19 @@ SITE_LOGO_SVG = (
     '<rect width="64" height="64" rx="14" fill="#11161d"/>'
     '<path d="M10 34 C16 34, 18 18, 24 18 C30 18, 30 46, 36 46 C42 46, 44 24, 50 24 C53 24, 54 32, 56 32" '
     'fill="none" stroke="#4fd1a5" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/></svg>'
+)
+CDN_LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+    '<rect width="64" height="64" rx="12" fill="#f4f1ea" stroke="#1f3a52" stroke-width="3"/>'
+    '<line x1="10" y1="34" x2="54" y2="34" stroke="#9aa7b2" stroke-width="1.5"/>'
+    '<line x1="16" y1="34" x2="16" y2="20" stroke="#1f3a52" stroke-width="2.5"/>'
+    '<circle cx="16" cy="20" r="3" fill="#c05621"/>'
+    '<line x1="26" y1="34" x2="26" y2="14" stroke="#1f3a52" stroke-width="2.5"/>'
+    '<circle cx="26" cy="14" r="3" fill="#c05621"/>'
+    '<line x1="36" y1="34" x2="36" y2="48" stroke="#1f3a52" stroke-width="2.5"/>'
+    '<circle cx="36" cy="48" r="3" fill="#c05621"/>'
+    '<line x1="46" y1="34" x2="46" y2="24" stroke="#1f3a52" stroke-width="2.5"/>'
+    '<circle cx="46" cy="24" r="3" fill="#c05621"/></svg>'
 )
 
 
@@ -264,8 +278,12 @@ server {{
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_session_tickets off;
 
-    root {SITE_DIR};
+    root {CDN_SITE_DIR};
     index index.html;
+
+    location /.well-known/acme-challenge/ {{
+        root {SITE_DIR};
+    }}
 
     location / {{
         try_files $uri $uri/ =404;
@@ -567,13 +585,19 @@ def install_cli_menu():
     write_file(CLI_PATH, (XUI_DIR / 'x-ui.sh').read_text(), 0o755)
 
 
-def deploy_static_site(state):
-    SITE_DIR.mkdir(mode=0o755, parents=True, exist_ok=True)
-    SITE_DIR.chmod(0o755)
-    for rel_path, content in static_site_files(state['domain']).items():
-        destination = SITE_DIR / rel_path
+def write_static_tree(root_dir, files):
+    root_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    root_dir.chmod(0o755)
+    for rel_path, content in files.items():
+        destination = root_dir / rel_path
         destination.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
         write_file(destination, content, 0o644)
+
+
+def deploy_static_site(state):
+    write_static_tree(SITE_DIR, static_site_files(state['domain']))
+    if state.get('cdn_domain'):
+        write_static_tree(CDN_SITE_DIR, cdn_static_site_files(state['cdn_domain']))
 
 
 def configure_web_stack(state):
@@ -1435,15 +1459,27 @@ class SSHRemote:
         run(self.initial_ssh + ['-O', 'exit', self.args.target], check=False)
 
 
+def site_crawl_files(domain, urls):
+    robots = f'User-agent: *\nAllow: /\n\nSitemap: https://{domain}/sitemap.xml\n'
+    sitemap = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        + ''.join(f'  <url><loc>https://{domain}{u}</loc></url>\n' for u in urls)
+        + '</urlset>\n'
+    )
+    return robots, sitemap
+
+
 def static_site_files(domain):
     brand = domain.split('.')[0].replace('-', ' ').title()
 
     def page(title, description, canonical, active, body, extra_script=''):
         nav_items = [('/', 'Home'), ('/notes/', 'Notes'), ('/tools/', 'Tools'), ('/about/', 'About')]
-        nav_html = ''.join(
-            f'<a href="{href}"{" aria-current=\"page\"" if href == active else ""}>{label}</a>'
-            for href, label in nav_items
-        )
+        nav_parts = []
+        for href, label in nav_items:
+            active_attr = ' aria-current="page"' if href == active else ''
+            nav_parts.append(f'<a href="{href}"{active_attr}>{label}</a>')
+        nav_html = ''.join(nav_parts)
         return (
             f'<!DOCTYPE html>\n<html lang="en">\n<head>\n'
             f'  <meta charset="UTF-8">\n'
@@ -1464,15 +1500,9 @@ def static_site_files(domain):
             f'</div></footer>\n{extra_script}</body>\n</html>\n'
         )
 
-    robots = f'User-agent: *\nAllow: /\n\nSitemap: https://{domain}/sitemap.xml\n'
     urls = ['/', '/notes/', '/notes/wavetable-aliasing.html', '/notes/small-room-modes.html',
             '/notes/delay-time-math.html', '/tools/', '/about/']
-    sitemap = (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
-        + ''.join(f'  <url><loc>https://{domain}{u}</loc></url>\n' for u in urls)
-        + '</urlset>\n'
-    )
+    robots, sitemap = site_crawl_files(domain, urls)
     style_css = ''':root {
   --bg: #f7f8fa; --surface: #ffffff; --text: #161b22; --muted: #59636e;
   --border: #d8dee4; --accent: #0f766e; --accent-soft: #e6f4f1; --code-bg: #eef2f6; --radius: 10px;
@@ -1701,6 +1731,180 @@ triplet_ms = straight_ms * (2 / 3)</code></pre>
                                  '/tools/', '/tools/', tools_body,
                                  extra_script='  <script src="/assets/tools.js" defer></script>\n'),
         'about/index.html': page(f'About — {brand}', f'About {brand}.', '/about/', '/about/', about_body),
+    }
+
+
+def cdn_static_site_files(cdn_domain):
+    brand = cdn_domain.split('.')[0].replace('-', ' ').title() + ' Lab'
+    css = ''':root { --bg: #f6f4ef; --paper: #ffffff; --ink: #1b242c; --muted: #5a6773; --line: #dcd6c8; --accent: #1f4e79; --warm: #b54708; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: Georgia, "Times New Roman", serif; background: var(--bg); color: var(--ink); line-height: 1.7; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.wrap { max-width: 820px; margin: 0 auto; padding: 0 20px; }
+header { background: var(--paper); border-bottom: 1px solid var(--line); }
+.bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; min-height: 62px; padding: 8px 0; }
+.brand { display: flex; align-items: center; gap: 10px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-weight: 700; color: var(--ink); }
+nav { display: flex; flex-wrap: wrap; gap: 10px 18px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 0.94rem; }
+nav a { color: var(--muted); }
+nav a.active { color: var(--accent); font-weight: 600; }
+main { padding: 36px 0 60px; }
+h1, h2, h3 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.25; }
+h1 { margin: 0 0 12px; font-size: 2rem; }
+.lead { color: var(--muted); font-size: 1.05rem; margin: 0 0 24px; }
+.panel { background: var(--paper); border: 1px solid var(--line); border-radius: 10px; padding: 20px 22px; margin: 18px 0; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+table { width: 100%; border-collapse: collapse; margin: 14px 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 0.94rem; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-size: 0.84rem; text-transform: uppercase; letter-spacing: 0.04em; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+label { display: block; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 0.84rem; color: var(--muted); margin-bottom: 4px; }
+input, select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 0.96rem; background: #fff; color: var(--ink); }
+.metric { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1rem; color: var(--warm); font-weight: 700; }
+code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; }
+pre { background: #f0ece3; padding: 14px; border-radius: 8px; overflow-x: auto; }
+footer { border-top: 1px solid var(--line); padding: 22px 0; color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 0.88rem; }
+'''
+    calc_js = '''(function () {
+  function byId(id) { return document.getElementById(id); }
+  function positive(value, min, max, fallback) {
+    var num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.min(max, Math.max(min, num));
+  }
+  function update() {
+    var sr = positive(byId("sr").value, 8000, 384000, 48000);
+    var bits = positive(byId("bits").value, 8, 32, 24);
+    var ch = Math.round(positive(byId("ch").value, 1, 64, 2));
+    var mins = positive(byId("mins").value, 0.1, 1440, 1);
+    var bps = sr * bits * ch;
+    var totalBytes = (bps / 8) * (mins * 60);
+    var mb = totalBytes / (1024 * 1024);
+    var nyquist = sr / 2000;
+    var snr = (6.02 * bits + 1.76).toFixed(1);
+    byId("out-kbps").textContent = (bps / 1000).toFixed(1) + " kbps";
+    byId("out-size").textContent = mb.toFixed(2) + " MiB";
+    byId("out-nyquist").textContent = nyquist.toFixed(2) + " kHz";
+    byId("out-snr").textContent = bits === 32 ? "Floating-point (~1528 dB)" : snr + " dB";
+  }
+  ["sr", "bits", "ch", "mins"].forEach(function (id) {
+    var el = byId(id);
+    if (el) {
+      el.addEventListener("input", update);
+      el.addEventListener("change", update);
+    }
+  });
+  if (byId("sr")) update();
+})();
+'''
+    nav_items = [('/', 'Overview'), ('/rates/', 'Sample Rates'), ('/calculator/', 'PCM Calculator'),
+                 ('/articles/resampling.html', 'Resampling'), ('/articles/dithering.html', 'Dithering')]
+
+    def page(title, desc, active, body, script=''):
+        nav_parts = []
+        for href, label in nav_items:
+            active_attr = ' class="active"' if href == active else ''
+            nav_parts.append(f'<a href="{href}"{active_attr}>{label}</a>')
+        nav = ''.join(nav_parts)
+        return f'''<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{title}</title>
+  <meta name="description" content="{desc}">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="/"><img src="/favicon.svg" alt="" width="24" height="24">{brand}</a>
+      <nav>{nav}</nav>
+    </div>
+  </header>
+  <main><div class="wrap">{body}</div></main>
+  <footer><div class="wrap">{cdn_domain} — Digital signal conversion &amp; PCM reference notes.</div></footer>
+{script}</body>
+</html>
+'''
+
+    index_body = '''<h1>Digital Sampling &amp; PCM Reference</h1>
+<p class="lead">Concise engineering tables, quantization math, and browser calculators for linear PCM recording, sample-rate conversion, and mastering delivery.</p>
+<div class="grid">
+  <div class="panel"><h3><a href="/rates/">Standard Sample Rates</a></h3><p>Comparison of 8 kHz to 192 kHz rates, Nyquist limits, and typical broadcast or studio targets.</p></div>
+  <div class="panel"><h3><a href="/calculator/">PCM Size &amp; Bitrate Calculator</a></h3><p>Estimate uncompressed WAV file size, data rate, Nyquist frequency, and theoretical SQNR.</p></div>
+  <div class="panel"><h3><a href="/articles/resampling.html">Polyphase Resampling</a></h3><p>How rational ratio conversion (44.1 ↔ 48 kHz) avoids passband droop and imaging artifacts.</p></div>
+  <div class="panel"><h3><a href="/articles/dithering.html">TPDF Dithering</a></h3><p>Why triangular probability density noise decouples quantization error from low-level signals.</p></div>
+</div>
+<div class="panel">
+  <h2>Nyquist-Shannon Quick Formula</h2>
+  <p>A band-limited signal with highest frequency <code>f_max</code> is reconstructed without aliasing when sampled at <code>f_s &gt; 2 * f_max</code>. Practical converters add a transition band so anti-aliasing filters remain linear-phase or low-ripple below <code>f_s / 2</code>.</p>
+</div>'''
+
+    rates_body = '''<h1>Standard PCM Sample Rates</h1>
+<p class="lead">Reference table of common linear PCM rates and their Nyquist cutoffs.</p>
+<div class="panel">
+  <table>
+    <thead><tr><th>Sample Rate</th><th>Nyquist Limit</th><th>Stereo 24-bit Bitrate</th><th>Primary Use</th></tr></thead>
+    <tbody>
+      <tr><td>8,000 Hz</td><td>4.00 kHz</td><td>384 kbps</td><td>Narrowband voice / telephony</td></tr>
+      <tr><td>16,000 Hz</td><td>8.00 kHz</td><td>768 kbps</td><td>Wideband speech &amp; ASR corpora</td></tr>
+      <tr><td>44,100 Hz</td><td>22.05 kHz</td><td>2,116.8 kbps</td><td>Red Book CD &amp; consumer music delivery</td></tr>
+      <tr><td>48,000 Hz</td><td>24.00 kHz</td><td>2,304.0 kbps</td><td>Video, broadcast, and modern streaming</td></tr>
+      <tr><td>88,200 Hz</td><td>44.10 kHz</td><td>4,233.6 kbps</td><td>2x oversampling for 44.1 kHz masters</td></tr>
+      <tr><td>96,000 Hz</td><td>48.00 kHz</td><td>4,608.0 kbps</td><td>Archival capture and nonlinear processing</td></tr>
+      <tr><td>192,000 Hz</td><td>96.00 kHz</td><td>9,216.0 kbps</td><td>Ultrasonic measurement and sound design</td></tr>
+    </tbody>
+  </table>
+</div>'''
+
+    calc_body = '''<h1>Uncompressed PCM Calculator</h1>
+<p class="lead">Compute linear PCM bitrate, file size, Nyquist cutoff, and ideal quantization floor directly in the browser.</p>
+<div class="panel">
+  <div class="fields">
+    <div><label for="sr">Sample rate (Hz)</label><select id="sr"><option value="44100">44,100 Hz</option><option value="48000" selected>48,000 Hz</option><option value="88200">88,200 Hz</option><option value="96000">96,000 Hz</option><option value="192000">192,000 Hz</option></select></div>
+    <div><label for="bits">Bit depth</label><select id="bits"><option value="16">16-bit int</option><option value="24" selected>24-bit int</option><option value="32">32-bit float</option></select></div>
+    <div><label for="ch">Channels</label><input id="ch" type="number" min="1" max="64" value="2"></div>
+    <div><label for="mins">Duration (min)</label><input id="mins" type="number" min="0.1" step="0.5" value="5"></div>
+  </div>
+  <table>
+    <tbody>
+      <tr><th>Bitrate</th><td id="out-kbps" class="metric">—</td></tr>
+      <tr><th>Estimated Size</th><td id="out-size" class="metric">—</td></tr>
+      <tr><th>Nyquist Frequency</th><td id="out-nyquist" class="metric">—</td></tr>
+      <tr><th>Theoretical SQNR</th><td id="out-snr" class="metric">—</td></tr>
+    </tbody>
+  </table>
+</div>'''
+
+    resampling_body = '''<article class="panel">
+  <h1>Polyphase Sample-Rate Conversion</h1>
+  <p>Converting between 44.1 kHz and 48 kHz corresponds to the rational ratio <code>160 / 147</code>. Naive zero-stuffing followed by a direct FIR filter at <code>7.056 MHz</code> wastes 99% of multiply-accumulate operations on zero samples.</p>
+  <p>A polyphase decomposition splits the prototype Kaiser-windowed sinc filter into <code>L = 160</code> sub-filters and evaluates only the single branch needed for each output timestamp.</p>
+  <pre>output[m] = sum_k h[(m * M) mod L + k * L] * input[floor((m * M) / L) - k]</pre>
+  <p>Choosing a stopband attenuation of at least 120 dB keeps imaging artifacts well below the noise floor of 24-bit studio converters.</p>
+</article>'''
+
+    dithering_body = '''<article class="panel">
+  <h1>TPDF Dithering and Quantization Error</h1>
+  <p>When truncating 32-bit float or 24-bit integer audio down to 16-bit PCM, deterministic rounding creates signal-correlated harmonic distortion that becomes audible during quiet reverb tails.</p>
+  <p>Adding two independent uniform random variables in <code>[-0.5 LSB, +0.5 LSB]</code> yields a triangular probability density function (TPDF) in <code>[-1 LSB, +1 LSB]</code>. Both the mean and variance of the resulting error become independent of the input signal, trading correlated distortion for a smooth white noise floor roughly 3 dB higher than naive truncation.</p>
+</article>'''
+
+    robots, sitemap = site_crawl_files(cdn_domain, [href for href, _ in nav_items])
+
+    return {
+        'favicon.svg': CDN_LOGO_SVG + '\n',
+        'robots.txt': robots,
+        'sitemap.xml': sitemap,
+        'assets/site.css': css,
+        'assets/calc.js': calc_js,
+        'index.html': page(f'{brand} — Digital Sampling &amp; PCM Reference', 'PCM sample rate tables and quantization calculators.', '/', index_body),
+        'rates/index.html': page(f'Sample Rates — {brand}', 'Standard PCM sample rates and Nyquist limits.', '/rates/', rates_body),
+        'calculator/index.html': page(f'PCM Calculator — {brand}', 'Uncompressed PCM bitrate and WAV size calculator.', '/calculator/', calc_body, script='  <script src="/assets/calc.js" defer></script>\n'),
+        'articles/resampling.html': page(f'Polyphase Resampling — {brand}', 'Rational sample-rate conversion with polyphase FIR filters.', '/articles/resampling.html', resampling_body),
+        'articles/dithering.html': page(f'TPDF Dithering — {brand}', 'Triangular dither and quantization noise decorrelation.', '/articles/dithering.html', dithering_body),
     }
 
 

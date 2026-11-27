@@ -167,7 +167,7 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
 
 Если передать `--cdn-domain cdn.example.com` (и опционально `--cdn-address 203.0.113.10`), установщик автоматически:
 - выпускает один SAN-сертификат Let's Encrypt сразу на `--domain` и `--cdn-domain`;
-- создаёт отдельный HTTPS-блок nginx только для `--cdn-domain` (заглушка `/` + `/cdn/<random>` → `127.0.0.1:10086` без буферизации; панель и подписки через CDN-домен недоступны);
+- создаёт отдельный HTTPS-блок nginx только для `--cdn-domain` с собственным статическим сайтом в `/var/www/site-cdn` (отличным от заглушки `--domain`) + `/cdn/<random>` → `127.0.0.1:10086` без буферизации; панель и подписки через CDN-домен недоступны;
 - создаёт inbound `VLESS XHTTP CDN` (`127.0.0.1:10086`, `security: none`, `mode: packet-up`, сквозное шифрование `mlkem768x25519plus`), привязывает к нему того же клиента `primary` и добавляет запись на странице **Хосты (`Hosts`)** в 3x-ui v3.6.0 (`Address: --cdn-address` или `--cdn-domain`, `Port: 443`, `Security: tls`, `SNI/Host: --cdn-domain`, `fp: chrome`, `alpn: h2,http/1.1`).
 
 На время первого запуска `--cdn-domain` должен указывать напрямую на IP VM (DNS-only), чтобы Certbot выпустил SAN-сертификат по HTTP-01. После установки переведите `--cdn-domain` на выбранный CDN.

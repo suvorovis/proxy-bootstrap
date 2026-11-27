@@ -220,8 +220,11 @@ class DeployTests(unittest.TestCase):
         full_cfg = self.module.nginx_site_config(state)
         main_https, cdn_https = full_cfg.split('server_name cdn.example.com;', 1)
         self.assertIn('server_name node.example.com;', main_https)
+        self.assertIn('root /var/www/site;', main_https)
         self.assertIn('location /panelpath/', main_https)
         self.assertNotIn('location /cdn/1234abcd', main_https)
+        self.assertIn('root /var/www/site-cdn;', cdn_https)
+        self.assertIn('location /.well-known/acme-challenge/', cdn_https)
         self.assertNotIn('/panelpath/', cdn_https)
         self.assertNotIn('/subsecret/', cdn_https)
         self.assertIn('location /cdn/1234abcd {', cdn_https)
@@ -357,6 +360,12 @@ class DeployTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.module.validate_subscription(reality_link, state)
 
+    def assert_no_proxy_leaks(self, files):
+        for rel_path, content in files.items():
+            lowered = content.lower()
+            for forbidden in ['vless', 'xray', '3x-ui', 'reality', 'proxy-bootstrap']:
+                self.assertNotIn(forbidden, lowered, f'{forbidden} leaked in {rel_path}')
+
     def test_static_site_files_render_domain_cleanly_without_proxy_leaks(self):
         files = self.module.static_site_files('studio.example.org')
         expected_paths = {
@@ -369,19 +378,39 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(expected_paths.issubset(files.keys()))
         self.assertIn('https://studio.example.org/sitemap.xml', files['robots.txt'])
         self.assertIn('https://studio.example.org/tools/', files['sitemap.xml'])
-        for rel_path, content in files.items():
-            lowered = content.lower()
-            for forbidden in ['vless', 'xray', '3x-ui', 'reality', 'proxy-bootstrap']:
-                self.assertNotIn(forbidden, lowered, f'{forbidden} leaked in {rel_path}')
+        self.assert_no_proxy_leaks(files)
+
+    def test_cdn_static_site_files_provide_distinct_pages_without_proxy_leaks(self):
+        main_files = self.module.static_site_files('studio.example.org')
+        cdn_files = self.module.cdn_static_site_files('cdn.example.org')
+        expected_paths = {
+            'index.html', 'favicon.svg', 'robots.txt', 'sitemap.xml',
+            'assets/site.css', 'assets/calc.js',
+            'rates/index.html', 'calculator/index.html',
+            'articles/resampling.html', 'articles/dithering.html',
+        }
+        self.assertTrue(expected_paths.issubset(cdn_files.keys()))
+        self.assertNotEqual(cdn_files['index.html'], main_files['index.html'])
+        self.assertIn('https://cdn.example.org/sitemap.xml', cdn_files['robots.txt'])
+        self.assertIn('https://cdn.example.org/calculator/', cdn_files['sitemap.xml'])
+        self.assert_no_proxy_leaks(cdn_files)
 
     def test_deploy_static_site_keeps_root_ownership_and_world_read_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             self.module.SITE_DIR = pathlib.Path(directory) / 'site'
+            self.module.CDN_SITE_DIR = pathlib.Path(directory) / 'site-cdn'
             with mock.patch.object(self.module.os, 'chown') as chown_mock:
                 self.module.deploy_static_site({'domain': 'node.example.com'})
             chown_mock.assert_not_called()
             self.assertEqual(self.module.SITE_DIR.stat().st_mode & 0o777, 0o755)
             self.assertEqual((self.module.SITE_DIR / 'index.html').stat().st_mode & 0o777, 0o644)
+            self.assertFalse(self.module.CDN_SITE_DIR.exists())
+
+            with mock.patch.object(self.module.os, 'chown') as chown_mock:
+                self.module.deploy_static_site({'domain': 'node.example.com', 'cdn_domain': 'cdn.example.com'})
+            chown_mock.assert_not_called()
+            self.assertEqual(self.module.CDN_SITE_DIR.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((self.module.CDN_SITE_DIR / 'calculator/index.html').stat().st_mode & 0o777, 0o644)
 
     def test_remote_main_uses_world_readable_umask_so_certbot_webroot_works(self):
         source = PYTHON_SCRIPT.read_text()
