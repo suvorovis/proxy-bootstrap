@@ -70,6 +70,8 @@ def parse_args(argv):
     p.add_argument('target', help='SSH alias or initial user@host (usually root@IP)')
     p.add_argument('--domain', required=True,
                    help='DNS domain pointing directly to the VM IP (A record, DNS-only, no CDN proxy)')
+    p.add_argument('--cdn-domain',
+                   help='Optional second domain for CDN-proxied VLESS/XHTTP/TLS fallback (e.g. Cloudflare, Yandex/VK CDN)')
     p.add_argument('--email', help='Email for Let\'s Encrypt certificate registration (optional)')
     p.add_argument('--port', type=int, help='Initial SSH port; otherwise use SSH config')
     p.add_argument('--identity', default='~/.ssh/id_rsa')
@@ -82,23 +84,36 @@ def parse_args(argv):
                    help='3x-ui subscription loopback port proxied behind nginx on 443 (default: 2096)')
     p.add_argument('--nginx-port', type=int, default=8443,
                    help='Local nginx HTTPS self-steal loopback port behind Xray 443 (default: 8443)')
+    p.add_argument('--cdn-port', type=int, default=10086,
+                   help='Local loopback port for optional CDN XHTTP inbound behind nginx (default: 10086)')
     p.add_argument('--name', help='Prefix for local recovery credentials file; defaults to a short SSH alias or proxy')
     p.add_argument('--public-host', help='Public IP/domain for VLESS client links; defaults to --domain')
     p.add_argument('--skip-upgrade', action='store_true', help='Skip apt upgrade (apt update still runs)')
     a = p.parse_args(argv)
     if not re.fullmatch(r'(?:[a-zA-Z0-9_.-]+@)?[a-zA-Z0-9][a-zA-Z0-9_.-]*', a.target):
         p.error('target must be an SSH alias, IPv4 or hostname, optionally prefixed by user@')
-    a.domain = a.domain.strip().lower().rstrip('.')
-    if not is_valid_domain(a.domain):
-        p.error('domain must be a valid DNS hostname (<= 253 chars, not an IP address)')
+    def normalize_domain(value, label):
+        normalized = value.strip().lower().rstrip('.')
+        if not is_valid_domain(normalized):
+            p.error(f'{label} must be a valid DNS hostname (<= 253 chars, not an IP address)')
+        return normalized
+
+    a.domain = normalize_domain(a.domain, 'domain')
+    if a.cdn_domain is not None:
+        a.cdn_domain = normalize_domain(a.cdn_domain, 'cdn-domain')
+        if a.cdn_domain == a.domain:
+            p.error('cdn-domain must differ from domain (main domain must stay DNS-only for REALITY)')
     if a.email is not None:
         a.email = a.email.strip()
         if not EMAIL_RE.fullmatch(a.email):
             p.error('invalid email address')
     ports = [a.ssh_port, a.ui_port, a.sub_port, a.nginx_port]
-    if (len(set(ports)) != 4 or any(x < 1024 or x > 65535 for x in ports) or
-            any(x in RESERVED_XUI_PORTS for x in ports)):
-        p.error('SSH/UI/subscription/nginx ports must be distinct, in 1024..65535, and not 11111/62789')
+    if a.cdn_domain is not None:
+        ports.append(a.cdn_port)
+    all_checked_ports = ports if a.cdn_domain is not None else ports + [a.cdn_port]
+    if (len(set(ports)) != len(ports) or any(x < 1024 or x > 65535 for x in all_checked_ports) or
+            any(x in RESERVED_XUI_PORTS for x in all_checked_ports)):
+        p.error('SSH/UI/subscription/nginx/cdn ports must be distinct, in 1024..65535, and not 11111/62789')
     if a.port is not None and not 1 <= a.port <= 65535:
         p.error('initial SSH port must be in 1..65535')
     if a.user == 'root' or not re.fullmatch(r'[a-z_][a-z0-9_-]{0,30}', a.user):
@@ -203,11 +218,17 @@ Subsystem sftp internal-sftp
 ''' % port
 
 
+def nginx_server_names(state):
+    if state.get('cdn_domain'):
+        return f"{state['domain']} {state['cdn_domain']}"
+    return state['domain']
+
+
 def nginx_http_config(state):
     ipv6_listen = '    listen [::]:80;\n' if state.get('ipv6', True) else ''
     return f'''server {{
     listen 80;
-{ipv6_listen}    server_name {state['domain']};
+{ipv6_listen}    server_name {nginx_server_names(state)};
     root {SITE_DIR};
 
     location /.well-known/acme-challenge/ {{ }}
@@ -222,6 +243,42 @@ def nginx_site_config(state):
     domain = state['domain']
     cert = state.get('cert_path', f'/etc/letsencrypt/live/{domain}/fullchain.pem')
     key = state.get('key_path', f'/etc/letsencrypt/live/{domain}/privkey.pem')
+    cdn_server = ''
+    if state.get('cdn_domain'):
+        cdn_server = f'''
+server {{
+    listen 127.0.0.1:{state['nginx_port']} ssl http2;
+    server_name {state['cdn_domain']};
+    port_in_redirect off;
+
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_tickets off;
+
+    root {SITE_DIR};
+    index index.html;
+
+    location / {{
+        try_files $uri $uri/ =404;
+    }}
+
+    location {state['cdn_xhttp_path']} {{
+        proxy_request_buffering off;
+        proxy_buffering off;
+        client_max_body_size 0;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_connect_timeout 10s;
+        proxy_pass http://127.0.0.1:{state['cdn_port']};
+    }}
+}}
+'''
     return f'''map $http_upgrade $connection_upgrade {{
     default upgrade;
     '' close;
@@ -274,15 +331,51 @@ server {{
         proxy_redirect off;
     }}
 }}
-'''
+{cdn_server}'''
 
 
-def certbot_command(domain, email):
-    cmd = ['certbot', 'certonly', '--webroot', '-w', str(SITE_DIR), '-d', domain,
-           '--non-interactive', '--agree-tos']
+def certbot_command(domain, email, cdn_domain=None):
+    cmd = ['certbot', 'certonly', '--webroot', '-w', str(SITE_DIR), '-d', domain]
+    if cdn_domain:
+        cmd += ['-d', cdn_domain]
+    cmd += ['--non-interactive', '--agree-tos']
     if email:
         return cmd + ['--email', email]
     return cmd + ['--register-unsafely-without-email']
+
+
+SNIFFING_CONFIG = {'enabled': True, 'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True}
+
+
+def make_xhttp_settings(path, mode, host=''):
+    return {
+        'path': path,
+        'host': host,
+        'headers': {},
+        'scMaxBufferedPosts': 30,
+        'scMaxEachPostBytes': '1000000',
+        'scStreamUpServerSecs': '20-80',
+        'noSSEHeader': False,
+        'xPaddingBytes': '100-1000',
+        'mode': mode,
+    }
+
+
+def make_vless_client(client_id, email, sub_id):
+    # In 3x-ui 3.6.0 Client.tgId is int64; a string causes JSON unmarshal errors when editing clients.
+    return {
+        'id': client_id,
+        'email': email,
+        'enable': True,
+        'flow': '',
+        'subId': sub_id,
+        'tgId': 0,
+        'comment': '',
+        'limitIp': 0,
+        'totalGB': 0,
+        'expiryTime': 0,
+        'reset': 0,
+    }
 
 
 def make_inbound(state):
@@ -292,17 +385,7 @@ def make_inbound(state):
         'network': 'xhttp',
         'security': 'reality',
         'externalProxy': [],
-        'xhttpSettings': {
-            'path': state['xhttp_path'],
-            'host': '',
-            'headers': {},
-            'scMaxBufferedPosts': 30,
-            'scMaxEachPostBytes': '1000000',
-            'scStreamUpServerSecs': '20-80',
-            'noSSEHeader': False,
-            'xPaddingBytes': '100-1000',
-            'mode': 'auto',
-        },
+        'xhttpSettings': make_xhttp_settings(state['xhttp_path'], mode='auto'),
         'realitySettings': {
             'show': False,
             'xver': 0,
@@ -319,20 +402,6 @@ def make_inbound(state):
             },
         },
     }
-    # In 3x-ui 3.6.0 Client.tgId is int64; a string causes JSON unmarshal errors when editing clients.
-    clients = [{
-        'id': state['client_id'],
-        'email': 'primary',
-        'enable': True,
-        'flow': '',
-        'subId': state['sub_id'],
-        'tgId': 0,
-        'comment': '',
-        'limitIp': 0,
-        'totalGB': 0,
-        'expiryTime': 0,
-        'reset': 0,
-    }]
     return {
         'remark': 'VLESS XHTTP REALITY',
         'enable': True,
@@ -341,14 +410,47 @@ def make_inbound(state):
         'protocol': 'vless',
         'expiryTime': 0,
         'settings': json.dumps({
-            'clients': clients,
+            'clients': [make_vless_client(state['client_id'], 'primary', state['sub_id'])],
             'decryption': state['vless_decryption'],
             'encryption': state['vless_encryption'],
         }),
         'streamSettings': json.dumps(stream),
-        'sniffing': json.dumps({'enabled': True, 'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True}),
+        'sniffing': json.dumps(SNIFFING_CONFIG),
         'shareAddrStrategy': 'custom',
         'shareAddr': state['public_host'],
+    }
+
+
+def make_cdn_inbound(state):
+    cdn_domain = state['cdn_domain']
+    stream = {
+        'network': 'xhttp',
+        'security': 'none',
+        'externalProxy': [{
+            'forceTls': 'tls',
+            'dest': cdn_domain,
+            'port': 443,
+            'remark': 'CDN',
+            'sni': cdn_domain,
+            'fingerprint': 'chrome',
+            'alpn': ['h2', 'http/1.1'],
+        }],
+        'xhttpSettings': make_xhttp_settings(state['cdn_xhttp_path'], mode='packet-up', host=cdn_domain),
+    }
+    return {
+        'remark': 'VLESS XHTTP CDN',
+        'enable': True,
+        'listen': '127.0.0.1',
+        'port': state['cdn_port'],
+        'protocol': 'vless',
+        'expiryTime': 0,
+        'settings': json.dumps({
+            'clients': [make_vless_client(state['cdn_client_id'], 'primary-cdn', state['sub_id'])],
+            'decryption': 'none',
+            'encryption': 'none',
+        }),
+        'streamSettings': json.dumps(stream),
+        'sniffing': json.dumps(SNIFFING_CONFIG),
     }
 
 
@@ -465,7 +567,7 @@ def configure_web_stack(state):
     run(['nginx', '-t'])
     run(['systemctl', 'enable', '--now', 'nginx'])
     run(['systemctl', 'reload', 'nginx'])
-    run(certbot_command(state['domain'], state.get('email')))
+    run(certbot_command(state['domain'], state.get('email'), state.get('cdn_domain')))
     write_file(DEPLOY_HOOK_PATH, '#!/bin/sh\nsystemctl reload nginx\n', 0o755)
     write_file(available, nginx_site_config(state), 0o644)
     run(['nginx', '-t'])
@@ -543,16 +645,18 @@ def verify_https_endpoints(state, insecure=False):
     domain = state['domain']
     listen_ip = state.get('listen_ip', '127.0.0.1')
     endpoints = [
-        ('/', 'decoy site'),
-        (state['panel_path'], '3x-ui panel'),
-        (state['sub_path'] + state['sub_id'], 'subscription endpoint'),
-        (state['sub_json_path'] + state['sub_id'], 'JSON subscription endpoint'),
+        (domain, '/', 'decoy site'),
+        (domain, state['panel_path'], '3x-ui panel'),
+        (domain, state['sub_path'] + state['sub_id'], 'subscription endpoint'),
+        (domain, state['sub_json_path'] + state['sub_id'], 'JSON subscription endpoint'),
     ]
-    for path, label in endpoints:
+    if state.get('cdn_domain'):
+        endpoints.append((state['cdn_domain'], '/', 'CDN origin decoy site'))
+    for host, path, label in endpoints:
         cmd = ['curl', '--noproxy', '*', '--silent', '--show-error', '--max-time', '10',
-               '--resolve', f'{domain}:443:{listen_ip}',
+               '--resolve', f'{host}:443:{listen_ip}',
                '--output', '/dev/null', '--write-out', '%{http_code}',
-               f'https://{domain}{path}']
+               f'https://{host}{path}']
         if insecure:
             cmd.insert(1, '--insecure')
 
@@ -563,15 +667,17 @@ def verify_https_endpoints(state, insecure=False):
             return True
 
         poll_until(check_endpoint, attempts=15, delay=1,
-                   error_message=f'HTTPS check via port 443 failed for {label} ({path})')
+                   error_message=f'HTTPS check via port 443 failed for {label} ({host}{path})')
 
 
 def verify_deployment(state, insecure_tls=False):
     api = wait_panel(state)
     api.login(state)
     inbounds = api.request('panel/api/inbounds/list')
-    if len(inbounds) != 1 or inbounds[0]['port'] != 443 or not inbounds[0]['enable']:
-        raise RuntimeError('Expected one enabled VLESS inbound on 443')
+    expected_ports = {443, state['cdn_port']} if state.get('cdn_domain') else {443}
+    enabled_ports = {item['port'] for item in inbounds if item.get('enable')}
+    if len(inbounds) != len(expected_ports) or enabled_ports != expected_ports:
+        raise RuntimeError(f'Expected enabled VLESS inbounds on ports {sorted(expected_ports)}')
     payload = fetch_subscription_payload(state)
     vless_link = validate_subscription(payload, state)
     run([state['xray'], 'run', '-test', '-config', str(XUI_DIR / 'bin/config.json')], capture=True)
@@ -655,13 +761,30 @@ def probe_proxy(state):
     print('Proxy HTTPS self-test passed.', flush=True)
 
 
+def matches_vless_link(raw_link, expected_host, expected_user, expected_query):
+    link = urllib.parse.urlsplit(raw_link)
+    query = urllib.parse.parse_qs(link.query)
+    return (link.hostname == expected_host.lower() and link.port == 443 and
+            link.username == expected_user and
+            all(query.get(k) == [v] for k, v in expected_query.items()))
+
+
+def require_unique_vless_link(links, expected_host, expected_user, expected_query, error_message):
+    matches = [
+        item for item in links
+        if matches_vless_link(item, expected_host, expected_user, expected_query)
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(error_message)
+    return matches[0]
+
+
 def validate_subscription(payload, state):
     links = [line for line in payload.splitlines() if line.startswith('vless://')]
-    if len(links) != 1:
-        raise RuntimeError('Expected exactly one VLESS link in subscription')
-    link = urllib.parse.urlsplit(links[0])
-    query = urllib.parse.parse_qs(link.query)
-    expected = {
+    expected_count = 2 if state.get('cdn_domain') else 1
+    if len(links) != expected_count:
+        raise RuntimeError(f'Expected {expected_count} VLESS link(s) in subscription, got {len(links)}')
+    reality_expected = {
         'pbk': state['reality_public_key'],
         'sid': state['short_id'],
         'sni': state['domain'],
@@ -671,11 +794,26 @@ def validate_subscription(payload, state):
         'mode': 'auto',
     }
     if 'vless_encryption' in state:
-        expected['encryption'] = state['vless_encryption']
-    if (link.hostname != state['public_host'].lower() or link.port != 443 or
-            link.username != state['client_id'] or any(query.get(k) != [v] for k, v in expected.items())):
-        raise RuntimeError('Subscription endpoint, transport or REALITY credentials do not match')
-    return links[0]
+        reality_expected['encryption'] = state['vless_encryption']
+    reality_link = require_unique_vless_link(
+        links, state['public_host'], state['client_id'], reality_expected,
+        'Subscription endpoint, transport or REALITY credentials do not match',
+    )
+    if state.get('cdn_domain'):
+        cdn_expected = {
+            'type': 'xhttp',
+            'security': 'tls',
+            'sni': state['cdn_domain'],
+            'host': state['cdn_domain'],
+            'fp': 'chrome',
+            'path': state['cdn_xhttp_path'],
+            'mode': 'packet-up',
+        }
+        require_unique_vless_link(
+            links, state['cdn_domain'], state['cdn_client_id'], cdn_expected,
+            'Subscription CDN XHTTP/TLS profile does not match',
+        )
+    return reality_link
 
 
 def parse_x25519(output):
@@ -781,6 +919,8 @@ def install_panel(state):
     api = wait_panel(state)
     api.login(state)
     api.request('panel/api/inbounds/add', make_inbound(state))
+    if state.get('cdn_domain'):
+        api.request('panel/api/inbounds/add', make_cdn_inbound(state))
     register_pending_proxy(api, state)
     run(['systemctl', 'restart', 'x-ui.service'])
     state['vless_link'] = verify_deployment(state)
@@ -954,6 +1094,8 @@ def preflight(options):
     if ufw.exists() and re.search(r'^ENABLED=yes$', ufw.read_text(), re.M):
         raise RuntimeError('Existing UFW configuration is enabled; use a fresh VM')
     service_ports = [80, 443, options['ui_port'], options['sub_port'], options['nginx_port']]
+    if options.get('cdn_domain'):
+        service_ports.append(options['cdn_port'])
     if options['old_port'] in service_ports:
         raise RuntimeError(f"Initial SSH port {options['old_port']} collides with a required service port")
     ports_to_check = list(service_ports)
@@ -979,7 +1121,7 @@ def install_dependencies(skip_upgrade):
 
 
 def build_initial_state(options):
-    return dict(
+    state = dict(
         options,
         phase='installing',
         ipv6=ipv6_enabled(),
@@ -994,6 +1136,10 @@ def build_initial_state(options):
         short_id=secrets.token_hex(8),
         spider_x='/' + secrets.token_hex(8),
     )
+    if options.get('cdn_domain'):
+        state['cdn_xhttp_path'] = '/cdn/' + secrets.token_hex(4)
+        state['cdn_client_id'] = str(uuid.uuid4())
+    return state
 
 
 def enable_bbr():
@@ -1012,8 +1158,11 @@ def remote_prepare(options):
         state = load_state()
         if state['phase'] != 'complete' or (STATE_DIR / 'rolled-back').exists():
             raise RuntimeError('Incomplete previous deployment. Inspect /var/lib/proxy-bootstrap; no automatic overwrite.')
-        for key in ['user', 'ssh_port', 'ui_port', 'sub_port', 'nginx_port', 'domain', 'public_host']:
-            if state[key] != options[key]:
+        checked_keys = ['user', 'ssh_port', 'ui_port', 'sub_port', 'nginx_port', 'domain', 'cdn_domain', 'public_host']
+        if state.get('cdn_domain') or options.get('cdn_domain'):
+            checked_keys.append('cdn_port')
+        for key in checked_keys:
+            if state.get(key) != options.get(key):
                 raise RuntimeError('Existing deployment has different option: ' + key)
         state['vless_link'] = verify_deployment(state)
         save_state(state)
@@ -1050,7 +1199,10 @@ def remote_finalize(state):
 def verify_listeners(state):
     output = run(['ss', '-H', '-lnt'], capture=True).stdout
     listeners = [line.split()[3] for line in output.splitlines()]
-    for port in [state['ui_port'], state['sub_port'], state['nginx_port']]:
+    loopback_ports = [state['ui_port'], state['sub_port'], state['nginx_port']]
+    if state.get('cdn_domain'):
+        loopback_ports.append(state['cdn_port'])
+    for port in loopback_ports:
         matches = [address for address in listeners if address.endswith(':' + str(port))]
         if matches != ['127.0.0.1:' + str(port)]:
             raise RuntimeError(f'Service {port} is not bound exclusively to IPv4 loopback')
@@ -1080,6 +1232,7 @@ def publish_credentials(state):
     domain = state['domain']
     report = {
         'domain': domain,
+        'cdn_domain': state.get('cdn_domain'),
         'site_url': f'https://{domain}/',
         'panel_url': f"https://{domain}{state['panel_path']}",
         'panel_path': state['panel_path'],
@@ -1090,6 +1243,7 @@ def publish_credentials(state):
         'sub_id': state['sub_id'],
         'sub_path': state['sub_path'],
         'xhttp_path': state['xhttp_path'],
+        'cdn_xhttp_path': state.get('cdn_xhttp_path'),
         'vless_link': state.get('vless_link', ''),
         'sudo_password': state.get('sudo_password'),
         'upstream_proxy_available': state.get('upstream_proxy_available', False),
@@ -1529,6 +1683,8 @@ def main():
         finally:
             remote.close()
     print('\nDeployment verified. Domain: ' + report['domain'])
+    if report.get('cdn_domain'):
+        print('CDN fallback domain: ' + report['cdn_domain'])
     print('Decoy site: ' + report['site_url'])
     print('Panel URL (HTTPS on 443): ' + report['panel_url'])
     print('Panel login: ' + report['panel_user'] + '\nPanel password: ' + report['panel_password'])

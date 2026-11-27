@@ -11,7 +11,13 @@ SSH и доступом к GitHub/apt/Let's Encrypt. Поддержаны `amd64
 1. Зарегистрируйте домен и создайте **A-запись** `ваш-домен → IP новой VM`.
    Если DNS в Cloudflare — обязательно режим **DNS only (серое облако)**,
    без проксирования CDN (иначе REALITY-рукопожатие не пройдёт).
-2. Во внешнем фаерволе провайдера (если включён) должны быть открыты TCP
+2. Если планируете резервный профиль `--cdn-domain`: на время первого запуска
+   второй домен тоже должен указывать напрямую на IP VM (DNS-only / проксирование
+   CDN временно выключено), чтобы Certbot выпустил SAN-сертификат по HTTP-01.
+   После установки включите проксирование CDN (в Cloudflare: `SSL/TLS → Full (Strict)`,
+   и оставьте доступным `/.well-known/acme-challenge/` по HTTP без принудительного
+   редиректа/кэширования для автопродления сертификата).
+3. Во внешнем фаерволе провайдера (если включён) должны быть открыты TCP
    `80` (выпуск и автопродление Let's Encrypt), `443` (VLESS/XHTTP/REALITY и
    self-steal HTTPS) и выбранный новый SSH-порт (по умолчанию `2222`).
 
@@ -41,6 +47,7 @@ bash ./deploy-proxy.sh new-vps --domain example.com
 | Параметр | По умолчанию / назначение |
 |---|---|
 | `--domain` | **Обязательный.** DNS-домен с A-записью на IP VM (DNS-only) |
+| `--cdn-domain` | Опциональный второй домен для резервного `VLESS + XHTTP + TLS` через CDN (Cloudflare, Yandex/VK CDN) |
 | `--email` | Email для Let's Encrypt (опционально) |
 | `--port` | Начальный SSH-порт; без параметра — из SSH config |
 | `--ssh-port` | Новый SSH-порт, `2222` |
@@ -49,13 +56,14 @@ bash ./deploy-proxy.sh new-vps --domain example.com
 | `--ui-port` | Локальный loopback-порт панели 3x-ui (`2053`, только `127.0.0.1`) |
 | `--sub-port` | Локальный loopback-порт подписок 3x-ui (`2096`, только `127.0.0.1`) |
 | `--nginx-port` | Локальный loopback-порт HTTPS nginx для self-steal (`8443`, только `127.0.0.1`) |
+| `--cdn-port` | Локальный loopback-порт для CDN XHTTP inbound за nginx (`10086`, только `127.0.0.1`) |
 | `--name` | Префикс имени локального файла recovery credentials |
 | `--public-host` | Внешний адрес в ссылках VLESS; по умолчанию равен `--domain` |
 | `--skip-upgrade` | Пропустить `apt upgrade` (`apt update` выполняется всегда) |
 
 VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты SSH/UI/sub/nginx
-должны быть уникальны, в диапазоне `1024..65535` и не пересекаться с внутренними
-портами 3x-ui (`11111`, `62789`).
+(и `cdn` при `--cdn-domain`) должны быть уникальны, в диапазоне `1024..65535`
+и не пересекаться с внутренними портами 3x-ui (`11111`, `62789`).
 
 ## Архитектура и что выполняется
 
@@ -64,11 +72,12 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
 - **Браузер / сканер / панель / подписки → `:443` (Xray REALITY) → `127.0.0.1:8443` (nginx TLS)** →
   - `/` — многостраничный статический сайт-заглушка (Audio DSP & Studio Utilities, чистые HTML/CSS/JS без внешних CDN);
   - `/<random-panel-path>/` → `127.0.0.1:2053` (панель 3x-ui);
-  - `/<random-sub-path>/` и `/<random-json-path>/` → `127.0.0.1:2096` (подписки 3x-ui).
+  - `/<random-sub-path>/` и `/<random-json-path>/` → `127.0.0.1:2096` (подписки 3x-ui);
+  - `/cdn/<random>` *(при `--cdn-domain`)* → `127.0.0.1:10086` (`VLESS + XHTTP`, `mode: packet-up`, без буферизации nginx) — резервный профиль через CDN (Cloudflare, Yandex Cloud CDN, VK Cloud CDN и др.) попадает в ту же подписку.
 
 Этапы установки:
 
-1. **Preflight:** проверка чистой Ubuntu/Debian с systemd, свободных портов (`80`, `443`, `ui`, `sub`, `nginx`, `ssh`) и отсутствия конфликта с начальным SSH-портом.
+1. **Preflight:** проверка чистой Ubuntu/Debian с systemd, свободных портов (`80`, `443`, `ui`, `sub`, `nginx`, `ssh`, плюс `cdn` при `--cdn-domain`) и отсутствия конфликта с начальным SSH-портом.
 2. **Зависимости:** `apt update`/`upgrade` и установка `nginx`, `certbot`, `nftables`, `fail2ban`, `openssl`, `curl`, `python3-bcrypt`, `python3-systemd` и др. (под `umask 0022`, чтобы webroot-токены certbot были читаемы для nginx).
 3. **Пользователь:** создание нового sudo-пользователя с ключ-доступом и случайным sudo-паролем, проверка реального `sudo`.
 4. **Web-стек (self-steal):**

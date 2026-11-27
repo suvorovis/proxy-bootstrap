@@ -41,6 +41,8 @@ class DeployTests(unittest.TestCase):
                 result = subprocess.run(cmd, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0)
                 self.assertIn('--domain', result.stdout)
+                self.assertIn('--cdn-domain', result.stdout)
+                self.assertIn('--cdn-port', result.stdout)
                 self.assertIn('--email', result.stdout)
                 self.assertIn('--nginx-port', result.stdout)
 
@@ -54,6 +56,11 @@ class DeployTests(unittest.TestCase):
             ('--ui-port', '2096', '--sub-port', '2096'),
             ('--nginx-port', '80'), ('--nginx-port', '443'), ('--nginx-port', '2053'),
             ('--nginx-port', '11111'), ('--nginx-port', '62789'), ('--nginx-port', '65536'),
+            ('--cdn-port', '80'), ('--cdn-port', '443'),
+            ('--cdn-domain', 'cdn.example.com', '--cdn-port', '8443'),
+            ('--cdn-port', '11111'), ('--cdn-port', '62789'), ('--cdn-port', '65536'),
+            ('--cdn-domain', 'node.example.com'),
+            ('--cdn-domain', '192.0.2.1'),
             ('--local-ui-port', '2054'), ('--local-sub-port', '2097'),
             ('--reality-site', 'example.com'),
             ('--user', 'root'), ('--user', 'a;id'),
@@ -174,7 +181,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn('location /jsonsecret/', full_cfg)
         self.assertIn('proxy_pass http://127.0.0.1:2096/jsonsecret/;', full_cfg)
 
-    def test_certbot_command_handles_optional_email(self):
+    def test_certbot_command_handles_optional_email_and_cdn_domain(self):
         cmd_with_email = self.module.certbot_command('node.example.com', 'ops@example.com')
         self.assertIn('--webroot', cmd_with_email)
         self.assertIn('/var/www/site', cmd_with_email)
@@ -186,6 +193,92 @@ class DeployTests(unittest.TestCase):
         cmd_no_email = self.module.certbot_command('node.example.com', None)
         self.assertIn('--register-unsafely-without-email', cmd_no_email)
         self.assertNotIn('--email', cmd_no_email)
+
+        cmd_with_cdn = self.module.certbot_command('node.example.com', 'ops@example.com', 'cdn.example.com')
+        self.assertEqual(cmd_with_cdn.count('-d'), 2)
+        self.assertIn('node.example.com', cmd_with_cdn)
+        self.assertIn('cdn.example.com', cmd_with_cdn)
+
+    def test_cdn_nginx_config_isolates_panel_and_inbound_supports_any_cdn_origin(self):
+        state = dict(
+            domain='node.example.com', cdn_domain='cdn.example.com',
+            nginx_port=8443, ui_port=2053, sub_port=2096, cdn_port=10086,
+            panel_path='/panelpath/', sub_path='/subsecret/', sub_json_path='/jsonsecret/',
+            cdn_xhttp_path='/cdn/1234abcd', cdn_client_id='cdn-uuid', sub_id='shared-sub-id',
+            ipv6=True,
+        )
+        http_cfg = self.module.nginx_http_config(state)
+        self.assertIn('server_name node.example.com cdn.example.com;', http_cfg)
+
+        full_cfg = self.module.nginx_site_config(state)
+        main_https, cdn_https = full_cfg.split('server_name cdn.example.com;', 1)
+        self.assertIn('server_name node.example.com;', main_https)
+        self.assertIn('location /panelpath/', main_https)
+        self.assertNotIn('location /cdn/1234abcd', main_https)
+        self.assertNotIn('/panelpath/', cdn_https)
+        self.assertNotIn('/subsecret/', cdn_https)
+        self.assertIn('location /cdn/1234abcd {', cdn_https)
+        self.assertIn('proxy_request_buffering off;', cdn_https)
+        self.assertIn('proxy_buffering off;', cdn_https)
+        self.assertIn('client_max_body_size 0;', cdn_https)
+        self.assertIn('proxy_pass http://127.0.0.1:10086;', cdn_https)
+
+        inbound = self.module.make_cdn_inbound(state)
+        self.assertEqual(inbound['listen'], '127.0.0.1')
+        self.assertEqual(inbound['port'], 10086)
+        self.assertEqual(inbound['protocol'], 'vless')
+        stream = json.loads(inbound['streamSettings'])
+        self.assertEqual((stream['network'], stream['security']), ('xhttp', 'none'))
+        self.assertEqual(stream['xhttpSettings']['path'], '/cdn/1234abcd')
+        self.assertEqual(stream['xhttpSettings']['mode'], 'packet-up')
+        self.assertEqual(stream['xhttpSettings']['host'], 'cdn.example.com')
+        self.assertEqual(stream['externalProxy'], [{
+            'forceTls': 'tls', 'dest': 'cdn.example.com', 'port': 443, 'remark': 'CDN',
+            'sni': 'cdn.example.com', 'fingerprint': 'chrome', 'alpn': ['h2', 'http/1.1'],
+        }])
+        client = json.loads(inbound['settings'])['clients'][0]
+        self.assertEqual(client['id'], 'cdn-uuid')
+        self.assertEqual(client['subId'], 'shared-sub-id')
+        self.assertEqual(client['email'], 'primary-cdn')
+        self.assertIs(type(client['tgId']), int)
+        self.assertEqual(client['tgId'], 0)
+
+    def test_remote_prepare_is_backwards_compatible_with_pre_cdn_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.module.STATE_DIR = pathlib.Path(directory)
+            legacy_state = dict(
+                phase='complete', user='deploy', ssh_port=2222, ui_port=2053,
+                sub_port=2096, nginx_port=8443, domain='node.example.com',
+                public_host='node.example.com',
+            )
+            (self.module.STATE_DIR / 'state.json').write_text(json.dumps(legacy_state))
+            options = dict(legacy_state, cdn_domain=None, cdn_port=10086)
+            with mock.patch.object(self.module, 'verify_deployment', return_value='vless://ok'), \
+                 mock.patch.object(self.module, 'save_state'), \
+                 mock.patch.object(self.module, 'install_cli_menu'):
+                self.module.remote_prepare(options)
+
+    def test_subscription_validates_both_reality_and_cdn_links_when_cdn_enabled(self):
+        state = dict(
+            public_host='node.example.com', domain='node.example.com', cdn_domain='cdn.example.com',
+            client_id='uuid-main', cdn_client_id='uuid-cdn',
+            reality_public_key='B' * 43, short_id='0123456789abcdef',
+            xhttp_path='/api/abcd1234', cdn_xhttp_path='/cdn/5678ef90',
+            vless_encryption='mlkem768x25519plus.native.0rtt.' + 'E' * 43,
+        )
+        reality_link = 'vless://uuid-main@node.example.com:443?' + urllib.parse.urlencode(dict(
+            type='xhttp', security='reality', path='/api/abcd1234', mode='auto',
+            sni='node.example.com', sid=state['short_id'], pbk=state['reality_public_key'],
+            encryption=state['vless_encryption'],
+        ))
+        cdn_link = 'vless://uuid-cdn@cdn.example.com:443?' + urllib.parse.urlencode(dict(
+            type='xhttp', security='tls', path='/cdn/5678ef90', mode='packet-up',
+            sni='cdn.example.com', host='cdn.example.com', fp='chrome',
+            alpn='h2,http/1.1', encryption='none',
+        ))
+        self.module.validate_subscription(reality_link + '\n' + cdn_link, state)
+        with self.assertRaises(RuntimeError):
+            self.module.validate_subscription(reality_link, state)
 
     def test_static_site_files_render_domain_cleanly_without_proxy_leaks(self):
         files = self.module.static_site_files('studio.example.org')
