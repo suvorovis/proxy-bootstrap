@@ -1,3 +1,4 @@
+import ast
 import contextlib
 import hashlib
 import importlib.util
@@ -18,6 +19,7 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).parent
 SCRIPT = ROOT / 'deploy-proxy.sh'
 PYTHON_SCRIPT = ROOT / 'deploy_proxy.py'
+INTEGRATION_SCRIPT = ROOT / 'integration_check.py'
 
 
 class DeployTests(unittest.TestCase):
@@ -624,7 +626,8 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(stream['realitySettings']['serverName'], 'node.example.com')
         self.assertNotIn('mldsa65Verify', stream['realitySettings'])
 
-    def test_failed_https_probe_stops_its_client(self):
+    @contextlib.contextmanager
+    def mock_probe_env(self, **run_kwargs):
         state = dict(xray='/test/xray', client_id='uuid', domain='node.example.com',
                      reality_public_key='public', short_id='1234', xhttp_path='/api/abcd1234')
         process = mock.Mock()
@@ -632,12 +635,48 @@ class DeployTests(unittest.TestCase):
         with mock.patch.object(self.module.subprocess, 'Popen', return_value=process), \
              mock.patch.object(self.module.socket, 'socket') as reservation, \
              mock.patch.object(self.module.socket, 'create_connection'), \
-             mock.patch.object(self.module.subprocess, 'run', side_effect=subprocess.CalledProcessError(35, ['curl'])):
+             mock.patch.object(self.module.subprocess, 'run', **run_kwargs) as run_mock, \
+             contextlib.redirect_stdout(io.StringIO()):
             reservation.return_value.__enter__.return_value.getsockname.return_value = ('127.0.0.1', 10809)
+            yield state, process, run_mock
+
+    def assert_proxied_curl_clears_noproxy(self, cmd):
+        self.assertEqual(cmd.count('--noproxy'), 1, f'expected single --noproxy in {cmd!r}')
+        self.assertEqual(cmd[cmd.index('--noproxy') + 1], '', f'expected empty --noproxy in {cmd!r}')
+        self.assertFalse(any(arg.startswith('--noproxy=') for arg in cmd), f'unexpected --noproxy= in {cmd!r}')
+
+    def test_failed_https_probe_stops_its_client(self):
+        with self.mock_probe_env(side_effect=subprocess.CalledProcessError(35, ['curl'])) as (state, process, _):
             with self.assertRaises(RuntimeError):
                 self.module.probe_proxy(state)
         process.terminate.assert_called_once()
         process.wait.assert_called_once()
+
+    def test_probe_proxy_does_not_bypass_socks_with_wildcard_noproxy(self):
+        curl_result = subprocess.CompletedProcess(['curl'], 0, stdout='200', stderr='')
+        with self.mock_probe_env(return_value=curl_result) as (state, _, run_mock):
+            self.module.probe_proxy(state)
+        run_mock.assert_called_once()
+        cmd = run_mock.call_args.args[0]
+        self.assertEqual(cmd[cmd.index('--socks5-hostname') + 1], '127.0.0.1:10809')
+        self.assert_proxied_curl_clears_noproxy(cmd)
+
+    def test_integration_check_proxied_curl_commands_clear_noproxy(self):
+        tree = ast.parse(INTEGRATION_SCRIPT.read_text(), filename=str(INTEGRATION_SCRIPT))
+        proxy_flags = {'--socks5-hostname', '--socks5', '--proxy', '-x'}
+        proxied_curls = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.List) or not node.elts:
+                continue
+            first = node.elts[0]
+            if not (isinstance(first, ast.Constant) and first.value == 'curl'):
+                continue
+            literal_args = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+            if proxy_flags.intersection(literal_args):
+                proxied_curls.append(literal_args)
+        self.assertGreaterEqual(len(proxied_curls), 2)
+        for cmd in proxied_curls:
+            self.assert_proxied_curl_clears_noproxy(cmd)
 
     def test_remote_prepare_executes_phases_in_order(self):
         with tempfile.TemporaryDirectory() as directory:

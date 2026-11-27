@@ -769,8 +769,9 @@ def probe_proxy(state):
             process = subprocess.Popen([state['xray'], 'run', '-config', str(config_path)], stdout=log, stderr=log)
             try:
                 wait_for_local_socks(process, socks_port)
+                # --noproxy '' clears env NO_PROXY without disabling --socks5-hostname (unlike '*').
                 result = subprocess.run(
-                    ['curl', '--noproxy', '*', '--socks5-hostname', f'127.0.0.1:{socks_port}',
+                    ['curl', '--noproxy', '', '--socks5-hostname', f'127.0.0.1:{socks_port}',
                      '--fail', '--silent', '--show-error', '--max-time', '25', '--output', '/dev/null',
                      '--write-out', '%{http_code}', 'https://example.com'],
                     text=True, capture_output=True, check=True, timeout=30,

@@ -162,13 +162,13 @@ try:
             if client.poll() is not None:
                 print(pathlib.Path('/tmp/client.log').read_text())
                 raise RuntimeError('Test Xray client exited before opening SOCKS listener')
-            response = subprocess.check_output(['curl', '-fsS', '--max-time', '40',
+            response = subprocess.check_output(['curl', '--noproxy', '', '-fsS', '--max-time', '40',
                 '--socks5-hostname', '127.0.0.1:10808', 'https://example.com'], text=True)
             assert 'Example Domain' in response
             print('PASS: real HTTPS through VLESS encryption + XHTTP + REALITY self-steal')
 
             def request_https(url='https://example.com'):
-                return subprocess.run(['curl', '--noproxy', '*', '--socks5-hostname', '127.0.0.1:10808',
+                return subprocess.run(['curl', '--noproxy', '', '--socks5-hostname', '127.0.0.1:10808',
                     '--fail', '--silent', '--show-error', '--max-time', '12', '-o', '/dev/null', '-w', '%{http_code}', url],
                     capture_output=True, text=True)
 
