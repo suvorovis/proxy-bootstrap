@@ -47,7 +47,8 @@ bash ./deploy-proxy.sh new-vps --domain example.com
 | Параметр | По умолчанию / назначение |
 |---|---|
 | `--domain` | **Обязательный.** DNS-домен с A-записью на IP VM (DNS-only) |
-| `--cdn-domain` | Опциональный второй домен для резервного `VLESS + XHTTP + TLS` через CDN (Cloudflare, Yandex/VK CDN) |
+| `--cdn-domain` | Опциональный второй домен для резервного `VLESS + XHTTP + TLS` через CDN (Gcore, BunnyCDN, Fastly, CloudFront, Cloudflare и др.) |
+| `--cdn-address` | Опциональный edge-IP/хост CDN для записи на странице `Hosts` в 3x-ui; по умолчанию равен `--cdn-domain` |
 | `--email` | Email для Let's Encrypt (опционально) |
 | `--port` | Начальный SSH-порт; без параметра — из SSH config |
 | `--ssh-port` | Новый SSH-порт, `2222` |
@@ -73,7 +74,7 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
   - `/` — многостраничный статический сайт-заглушка (Audio DSP & Studio Utilities, чистые HTML/CSS/JS без внешних CDN);
   - `/<random-panel-path>/` → `127.0.0.1:2053` (панель 3x-ui);
   - `/<random-sub-path>/` и `/<random-json-path>/` → `127.0.0.1:2096` (подписки 3x-ui);
-  - `/cdn/<random>` *(при `--cdn-domain`)* → `127.0.0.1:10086` (`VLESS + XHTTP`, `mode: packet-up`, без буферизации nginx) — резервный профиль через CDN (Cloudflare, Yandex Cloud CDN, VK Cloud CDN и др.) попадает в ту же подписку.
+  - `/cdn/<random>` *(при `--cdn-domain`, в отдельном `server`-блоке без панели и подписок)* → `127.0.0.1:10086` (`VLESS + XHTTP`, `mode: packet-up`, `mlkem768x25519plus`, без буферизации nginx) — резервный профиль через CDN, привязанный к клиенту `primary` и нативной записи на странице **Хосты (`Hosts`)** в 3x-ui v3.6.0.
 
 Этапы установки:
 
@@ -161,6 +162,54 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
    работать напрямую, а остальной трафик остановится (в `direct` не утечёт).
 4. При необходимости добавьте дополнительные direct-домены в заготовку
    `full:replace-me.invalid → direct` (выше правила прокси) и включите её.
+
+## Настройка CDN-профиля (`--cdn-domain`)
+
+Если передать `--cdn-domain cdn.example.com` (и опционально `--cdn-address 203.0.113.10`), установщик автоматически:
+- выпускает один SAN-сертификат Let's Encrypt сразу на `--domain` и `--cdn-domain`;
+- создаёт отдельный HTTPS-блок nginx только для `--cdn-domain` (заглушка `/` + `/cdn/<random>` → `127.0.0.1:10086` без буферизации; панель и подписки через CDN-домен недоступны);
+- создаёт inbound `VLESS XHTTP CDN` (`127.0.0.1:10086`, `security: none`, `mode: packet-up`, сквозное шифрование `mlkem768x25519plus`), привязывает к нему того же клиента `primary` и добавляет запись на странице **Хосты (`Hosts`)** в 3x-ui v3.6.0 (`Address: --cdn-address` или `--cdn-domain`, `Port: 443`, `Security: tls`, `SNI/Host: --cdn-domain`, `fp: chrome`, `alpn: h2,http/1.1`).
+
+На время первого запуска `--cdn-domain` должен указывать напрямую на IP VM (DNS-only), чтобы Certbot выпустил SAN-сертификат по HTTP-01. После установки переведите `--cdn-domain` на выбранный CDN.
+
+### Пошаговая настройка на примере Gcore CDN
+
+Весь DNS зоны можно оставить у текущего DNS-провайдера (например, Cloudflare) — переносить корневой домен `--domain` не нужно.
+
+1. В Gcore Customer Portal перейдите в **CDN → CDN resources → Create CDN resource**:
+   - **Custom domain:** `cdn.example.com`;
+   - **Origin:** IP вашей VM (`203.0.113.20`), порт `443`, **Host header override:** `cdn.example.com`.
+2. В вашем DNS для `cdn.example.com`:
+   - удалите временную A-запись и создайте **CNAME** на выданный Gcore адрес (вида `cl-xxxxxxxx.gcorecdn.com`);
+   - если DNS в Cloudflare — обязательно **DNS only (серое облако)**, иначе трафик пойдёт через Cloudflare вместо Gcore;
+   - корневую A-запись `--domain` (`node.example.com → IP VM`, серое облако) не трогайте.
+3. В мастере интеграции Gcore выберите тип **Website**, откройте `http://cdn.example.com/` (или пропустите шаг, чтобы зайти в настройки ресурса).
+4. В настройках ресурса `cdn.example.com` в Gcore выставите:
+   - **Options → General → Origin pull protocol:** **`HTTPS`** (иначе nginx на `:443` вернёт `400 The plain HTTP request was sent to HTTPS port`) + **Origin SNI / Host header** = `cdn.example.com`;
+   - **SSL:** включить бесплатный **Let's Encrypt** сертификат (выпустится после появления CNAME);
+   - **Allowed HTTP methods:** разрешить **`GET`**, **`POST`**, **`HEAD`** (без `POST` XHTTP `packet-up` вернёт `405`);
+   - **Cache → CDN caching:** выключить (`Do not cache`) на весь ресурс или в **Rules** для паттерна `^/cdn/<random>`;
+   - **WAAP / Bot Protection:** выключить (или добавить bypass для `/cdn/<random>`), чтобы антибот не подмешивал JS-скрипты и cookies;
+   - **Redirect HTTP to HTTPS:** оставить выключенным (удобнее для автопродления `certbot renew`).
+5. Подождите 5–15 минут, пока Gcore раскатает конфиг на edge-узлы, и проверьте `https://cdn.example.com/` (`HTTP 200`).
+6. Если провайдер клиента режет именно тот edge-IP, в который резолвится CNAME, подберите рабочий edge-IP того же CDN и укажите его на странице **Хосты (`Hosts`)** в 3x-ui (поле **Address**), оставив `SNI` и `Host` равными `cdn.example.com` — либо задайте его сразу при установке через `--cdn-address`.
+
+### Какие ещё CDN подходят
+
+Схема `VLESS + XHTTP (packet-up) + TLS + mlkem768x25519plus` работает с любым CDN, который умеет проксировать `HTTPS` origin + `GET`/`POST` без кэширования и буферизации:
+
+**Зарубежные CDN** *(скрывают IP вашей VPS от локального провайдера; не входят в жёсткие мобильные белые списки РФ)*:
+- **Gcore CDN** — есть бесплатный тариф до 1 TB/мес (PAYG сверх лимита), настраивается по шагам выше;
+- **BunnyCDN** — оплата по трафику, поддержка HTTP/2 и кастомного origin SNI;
+- **Fastly** — есть бесплатный developer tier (требуется зарубежная карта);
+- **AWS CloudFront** — широкий пул edge-узлов, требуется зарубежная карта;
+- **Cloudflare** — настройка `SSL/TLS → Full (Strict)` и оранжевое облако на `cdn.example.com`; учтите, что в РФ подсети Cloudflare массово режутся ТСПУ (обрыв/таймаут на ~16 КБ).
+
+**Российские CDN** *(вариант только если нужен обход жёстких мобильных белых списков РФ; требуют российский аккаунт/биллинг, что связывает ваш аккаунт с origin IP, и формально нарушают ToS CDN про статический контент)*:
+- **Yandex Cloud CDN**;
+- **VK Cloud CDN**;
+- **EdgeЦентр**;
+- **NGENIX**.
 
 ## Откат и восстановление
 

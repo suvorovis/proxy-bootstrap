@@ -71,7 +71,9 @@ def parse_args(argv):
     p.add_argument('--domain', required=True,
                    help='DNS domain pointing directly to the VM IP (A record, DNS-only, no CDN proxy)')
     p.add_argument('--cdn-domain',
-                   help='Optional second domain for CDN-proxied VLESS/XHTTP/TLS fallback (e.g. Cloudflare, Yandex/VK CDN)')
+                   help='Optional second domain for CDN-proxied VLESS/XHTTP/TLS fallback (e.g. Gcore, BunnyCDN, Fastly, CloudFront, Cloudflare)')
+    p.add_argument('--cdn-address',
+                   help='Optional CDN edge IP/host for the 3x-ui Hosts entry (defaults to --cdn-domain)')
     p.add_argument('--email', help='Email for Let\'s Encrypt certificate registration (optional)')
     p.add_argument('--port', type=int, help='Initial SSH port; otherwise use SSH config')
     p.add_argument('--identity', default='~/.ssh/id_rsa')
@@ -103,6 +105,12 @@ def parse_args(argv):
         a.cdn_domain = normalize_domain(a.cdn_domain, 'cdn-domain')
         if a.cdn_domain == a.domain:
             p.error('cdn-domain must differ from domain (main domain must stay DNS-only for REALITY)')
+    if a.cdn_address is not None:
+        if a.cdn_domain is None:
+            p.error('cdn-address requires --cdn-domain')
+        a.cdn_address = a.cdn_address.strip().lower().rstrip('.')
+        if not is_valid_public_host(a.cdn_address):
+            p.error('invalid IP or hostname for cdn-address')
     if a.email is not None:
         a.email = a.email.strip()
         if not EMAIL_RE.fullmatch(a.email):
@@ -426,15 +434,7 @@ def make_cdn_inbound(state):
     stream = {
         'network': 'xhttp',
         'security': 'none',
-        'externalProxy': [{
-            'forceTls': 'tls',
-            'dest': cdn_domain,
-            'port': 443,
-            'remark': 'CDN',
-            'sni': cdn_domain,
-            'fingerprint': 'chrome',
-            'alpn': ['h2', 'http/1.1'],
-        }],
+        'externalProxy': [],
         'xhttpSettings': make_xhttp_settings(state['cdn_xhttp_path'], mode='packet-up', host=cdn_domain),
     }
     return {
@@ -445,12 +445,35 @@ def make_cdn_inbound(state):
         'protocol': 'vless',
         'expiryTime': 0,
         'settings': json.dumps({
-            'clients': [make_vless_client(state['cdn_client_id'], 'primary-cdn', state['sub_id'])],
-            'decryption': 'none',
-            'encryption': 'none',
+            'clients': [],
+            'decryption': state.get('cdn_vless_decryption', 'none'),
+            'encryption': state.get('cdn_vless_encryption', 'none'),
         }),
         'streamSettings': json.dumps(stream),
         'sniffing': json.dumps(SNIFFING_CONFIG),
+    }
+
+
+def cdn_endpoint(data):
+    return data.get('cdn_address') or data.get('cdn_domain')
+
+
+def format_host_port(host, port):
+    return f'[{host}]:{port}' if ':' in host else f'{host}:{port}'
+
+
+def make_cdn_host(state, inbound_id):
+    cdn_domain = state['cdn_domain']
+    return {
+        'inboundIds': [inbound_id],
+        'hosts': [cdn_endpoint(state)],
+        'remark': 'VLESS XHTTP CDN',
+        'port': 443,
+        'security': 'tls',
+        'sni': cdn_domain,
+        'hostHeader': cdn_domain,
+        'fingerprint': 'chrome',
+        'alpn': ['h2', 'http/1.1'],
     }
 
 
@@ -806,11 +829,16 @@ def validate_subscription(payload, state):
             'sni': state['cdn_domain'],
             'host': state['cdn_domain'],
             'fp': 'chrome',
+            'alpn': 'h2,http/1.1',
             'path': state['cdn_xhttp_path'],
             'mode': 'packet-up',
         }
+        if 'cdn_vless_encryption' in state:
+            cdn_expected['encryption'] = state['cdn_vless_encryption']
+        # Legacy CDN states stored a separate cdn_client_id before primary client attach.
+        cdn_user = state.get('cdn_client_id') or state['client_id']
         require_unique_vless_link(
-            links, state['cdn_domain'], state['cdn_client_id'], cdn_expected,
+            links, cdn_endpoint(state), cdn_user, cdn_expected,
             'Subscription CDN XHTTP/TLS profile does not match',
         )
     return reality_link
@@ -844,15 +872,20 @@ def parse_vlessenc(output):
     raise ValueError('No complete X25519 VLESS encryption pair in Xray output')
 
 
-def generate_profile_keys(xray):
+def generate_profile_keys(xray, include_cdn=False):
     private, public = parse_x25519(run([xray, 'x25519'], capture=True).stdout)
     decryption, encryption = parse_vlessenc(run([xray, 'vlessenc'], capture=True).stdout)
-    return {
+    keys = {
         'reality_private_key': private,
         'reality_public_key': public,
         'vless_decryption': decryption,
         'vless_encryption': encryption,
     }
+    if include_cdn:
+        cdn_decryption, cdn_encryption = parse_vlessenc(run([xray, 'vlessenc'], capture=True).stdout)
+        keys['cdn_vless_decryption'] = cdn_decryption
+        keys['cdn_vless_encryption'] = cdn_encryption
+    return keys
 
 
 def make_proxy_placeholder():
@@ -910,7 +943,7 @@ Re-running the installer does not reset existing proxy details or rule switches.
 
 def install_panel(state):
     state['xray'] = install_archive()
-    state.update(generate_profile_keys(state['xray']))
+    state.update(generate_profile_keys(state['xray'], include_cdn=bool(state.get('cdn_domain'))))
     save_state(state)
     configure_database(state)
     write_file('/etc/systemd/system/x-ui.service', xui_service_unit(), 0o644)
@@ -920,7 +953,9 @@ def install_panel(state):
     api.login(state)
     api.request('panel/api/inbounds/add', make_inbound(state))
     if state.get('cdn_domain'):
-        api.request('panel/api/inbounds/add', make_cdn_inbound(state))
+        cdn_inbound = api.request('panel/api/inbounds/add', make_cdn_inbound(state))
+        api.request('panel/api/clients/primary/attach', {'inboundIds': [cdn_inbound['id']]})
+        api.request('panel/api/hosts/add', make_cdn_host(state, cdn_inbound['id']))
     register_pending_proxy(api, state)
     run(['systemctl', 'restart', 'x-ui.service'])
     state['vless_link'] = verify_deployment(state)
@@ -1138,7 +1173,6 @@ def build_initial_state(options):
     )
     if options.get('cdn_domain'):
         state['cdn_xhttp_path'] = '/cdn/' + secrets.token_hex(4)
-        state['cdn_client_id'] = str(uuid.uuid4())
     return state
 
 
@@ -1164,6 +1198,8 @@ def remote_prepare(options):
         for key in checked_keys:
             if state.get(key) != options.get(key):
                 raise RuntimeError('Existing deployment has different option: ' + key)
+        if (state.get('cdn_domain') or options.get('cdn_domain')) and cdn_endpoint(state) != cdn_endpoint(options):
+            raise RuntimeError('Existing deployment has different option: cdn_address')
         state['vless_link'] = verify_deployment(state)
         save_state(state)
         install_cli_menu()
@@ -1233,6 +1269,7 @@ def publish_credentials(state):
     report = {
         'domain': domain,
         'cdn_domain': state.get('cdn_domain'),
+        'cdn_address': state.get('cdn_address'),
         'site_url': f'https://{domain}/',
         'panel_url': f"https://{domain}{state['panel_path']}",
         'panel_path': state['panel_path'],
@@ -1684,7 +1721,8 @@ def main():
             remote.close()
     print('\nDeployment verified. Domain: ' + report['domain'])
     if report.get('cdn_domain'):
-        print('CDN fallback domain: ' + report['cdn_domain'])
+        endpoint = format_host_port(cdn_endpoint(report), 443)
+        print(f"CDN fallback domain: {report['cdn_domain']} (endpoint: {endpoint}, path: {report.get('cdn_xhttp_path')})")
     print('Decoy site: ' + report['site_url'])
     print('Panel URL (HTTPS on 443): ' + report['panel_url'])
     print('Panel login: ' + report['panel_user'] + '\nPanel password: ' + report['panel_password'])
