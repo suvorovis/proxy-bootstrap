@@ -194,9 +194,51 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
 5. Подождите 5–15 минут, пока Gcore раскатает конфиг на edge-узлы, и проверьте `https://cdn.example.com/` (`HTTP 200`).
 6. Если провайдер клиента режет именно тот edge-IP, в который резолвится CNAME, подберите рабочий edge-IP того же CDN и укажите его на странице **Хосты (`Hosts`)** в 3x-ui (поле **Address**), оставив `SNI` и `Host` равными `cdn.example.com` — либо задайте его сразу при установке через `--cdn-address`.
 
+### Пошаговая настройка на примере Yandex Cloud CDN
+
+Зону DNS можно оставить у текущего провайдера (например, Cloudflare) — переносить корневой домен или `--domain` не нужно.
+
+1. **DNS-записи:**
+   - основной домен `--domain` (`node.example.com`) оставьте прямой **A-записью** на IP VM (`203.0.113.20`, в Cloudflare — **DNS only / серое облако**);
+   - для `--cdn-domain` (`cdn.example.com`) создайте **CNAME** на выданный Yandex Cloud CDN адрес вида `<id>.topology.gslb.yccdn.ru` (в Cloudflare — **DNS only / серое облако**).
+2. **Настройки ресурса в Yandex Cloud CDN:**
+   - **Группа источников (origin):** IP вашей VM (`203.0.113.20`) или `node.example.com`, стандартные порты `80`/`443`;
+   - **Протокол взаимодействия с источником:** **`Как у клиента`** (`MATCH`) — HTTP-запросы (включая `/.well-known/acme-challenge/` для `certbot` и автопродления) пойдут на `:80`, а HTTPS-трафик XHTTP — на `:443`. При такой настройке переключать CNAME на временную A-запись при выпуске и продлении origin-сертификата не требуется *(если выбрать «Только HTTPS», для HTTP-01 придётся каждый раз временно менять CNAME на A-запись либо использовать DNS-01)*;
+   - **Заголовок `Host`:** пересылать исходный (или явно `cdn.example.com`);
+   - **Редирект HTTP → HTTPS на стороне CDN:** выключен (nginx на VM сам отдаёт `/.well-known/acme-challenge/` по HTTP и редиректит остальное на HTTPS);
+   - **Кэширование:** выключено (не кэшировать ответы и не вырезать заголовки/query/cookie, иначе `GET`-пакеты XHTTP будут кэшироваться или ломаться);
+   - **Методы запросов клиентов:** `GET`, `HEAD`, `OPTIONS` (плюс `POST`, если он разблокирован — см. ниже).
+3. **SSL-сертификат на стороне CDN (Yandex Certificate Manager):**
+   - В консоли Yandex Cloud откройте **Certificate Manager** в **том же каталоге (folder)**, что и CDN-ресурс, и создайте сертификат **Let's Encrypt** для `cdn.example.com` с проверкой прав по **DNS**;
+   - Добавьте у вашего DNS-провайдера рекомендованную **CNAME**-запись `_acme-challenge.<subdomain>` → `<id>.cm.yandexcloud.net` (в Cloudflare — **DNS only / серое облако**; CNAME лучше TXT, т.к. Certificate Manager сможет продлевать сертификат автоматически);
+   - Дождитесь статуса **`Issued` (Выдан)**, затем в настройках CDN-ресурса (**HTTPS / Сертификат**) выберите **Сертификат из Certificate Manager**, укажите созданный сертификат и сохраните;
+   - Раскатка сертификата на edge-узлы занимает **до 15 минут** (до этого CDN отдаёт дефолтный `*.yccdn.cloud.yandex.net`). Проверьте готовность командой `curl -I https://cdn.example.com/` — должен вернуться `HTTP/2 200` без ошибки SSL.
+4. **Особенности HTTP-методов (`POST` vs только `GET`/`HEAD`/`OPTIONS`):**
+   - **Если доступен `POST`:** по умолчанию в Yandex Cloud CDN методы `POST`, `PUT`, `PATCH`, `DELETE` заблокированы на уровне аккаунта (`405 Not Allowed`) и открываются по запросу в техподдержку Yandex Cloud (после чего включаются во вкладке **HTTP-заголовки и методы → Методы запросов клиентов** или `yc cdn resource update <ID> --allowed-http-methods GET,HEAD,OPTIONS,POST`). С включённым `POST` работает стандартный конфиг установщика (`mode: packet-up`, тело в `POST`) без правок.
+   - **Если доступны только `GET`, `HEAD`, `OPTIONS` (из коробки):** Yandex Cloud CDN возвращает `413 Payload Too Large` на `GET` с телом запроса, поэтому uplink нужно переключить на `GET` с передачей чанков в заголовках (`header`) или куках (`cookie`):
+     - в `streamSettings.xhttpSettings` инбаунда `VLESS XHTTP CDN` задайте:
+       ```json
+       {
+         "mode": "packet-up",
+         "uplinkHTTPMethod": "GET",
+         "uplinkDataPlacement": "header",
+         "uplinkDataKey": "X-Data",
+         "uplinkChunkSize": 4096,
+         "scMaxEachPostBytes": "8192",
+         "serverMaxHeaderBytes": 65536
+       }
+       ```
+       *(метод `GET` в Xray-core разрешён только при `mode: "packet-up"`; при проблемах с заголовками можно заменить `uplinkDataPlacement` на `"cookie"`)*;
+     - в `server`-блоке nginx для `cdn.example.com` увеличьте буферы заголовков, иначе nginx отклонит крупные `GET`-заголовки (`400`/`414`):
+       ```nginx
+       client_header_buffer_size 16k;
+       large_client_header_buffers 8 64k;
+       ```
+     - `3x-ui v3.6.0` автоматически пробрасывает `uplinkHTTPMethod`, `uplinkDataPlacement`, `uplinkDataKey`, `uplinkChunkSize` и `scMaxEachPostBytes` в параметр `extra` ссылки подписки. Учтите, что передача uplink через заголовки даёт меньшую скорость отдачи из-за лимита размера заголовков и требует современный Xray-клиент.
+
 ### Какие ещё CDN подходят
 
-Схема `VLESS + XHTTP (packet-up) + TLS + mlkem768x25519plus` работает с любым CDN, который умеет проксировать `HTTPS` origin + `GET`/`POST` без кэширования и буферизации:
+Схема `VLESS + XHTTP (packet-up) + TLS + mlkem768x25519plus` работает с любым CDN, который умеет проксировать `HTTPS` origin без кэширования и буферизации — с `GET`+`POST` напрямую либо только с `GET` через `uplinkHTTPMethod: "GET"` и `uplinkDataPlacement: "header"`/`"cookie"`:
 
 **Зарубежные CDN** *(скрывают IP вашей VPS от локального провайдера; не входят в жёсткие мобильные белые списки РФ)*:
 - **Gcore CDN** — есть бесплатный тариф до 1 TB/мес (PAYG сверх лимита), настраивается по шагам выше;
@@ -206,7 +248,7 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
 - **Cloudflare** — настройка `SSL/TLS → Full (Strict)` и оранжевое облако на `cdn.example.com`; учтите, что в РФ подсети Cloudflare массово режутся ТСПУ (обрыв/таймаут на ~16 КБ).
 
 **Российские CDN** *(вариант только если нужен обход жёстких мобильных белых списков РФ; требуют российский аккаунт/биллинг, что связывает ваш аккаунт с origin IP, и формально нарушают ToS CDN про статический контент)*:
-- **Yandex Cloud CDN**;
+- **Yandex Cloud CDN** — см. пошаговую настройку выше (включая работу без `POST` через `GET`/заголовки);
 - **VK Cloud CDN**;
 - **EdgeЦентр**;
 - **NGENIX**.
