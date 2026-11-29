@@ -249,7 +249,10 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(stream['xhttpSettings']['path'], '/cdn/1234abcd')
         self.assertEqual(stream['xhttpSettings']['mode'], 'packet-up')
         self.assertEqual(stream['xhttpSettings']['host'], 'cdn.example.com')
-        self.assertEqual(stream['xhttpSettings']['xmux'], {'hKeepAlivePeriod': 10})
+        self.assertEqual(
+            stream['xhttpSettings']['xmux'],
+            {'hKeepAlivePeriod': 10, 'hMaxRequestTimes': '600-900'},
+        )
         self.assertEqual(stream['externalProxy'], [])
         settings = json.loads(inbound['settings'])
         self.assertEqual(settings['clients'], [])

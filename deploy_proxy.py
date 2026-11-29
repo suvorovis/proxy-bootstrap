@@ -373,7 +373,10 @@ def certbot_command(domain, email, cdn_domain=None):
 SNIFFING_CONFIG = {'enabled': True, 'destOverride': ['http', 'tls', 'quic'], 'routeOnly': True}
 
 
-def make_xhttp_settings(path, mode, host=''):
+def make_xhttp_settings(path, mode, host='', max_request_times=None):
+    xmux = {'hKeepAlivePeriod': 10}
+    if max_request_times is not None:
+        xmux['hMaxRequestTimes'] = max_request_times
     return {
         'path': path,
         'host': host,
@@ -384,10 +387,8 @@ def make_xhttp_settings(path, mode, host=''):
         'noSSEHeader': False,
         'xPaddingBytes': '100-1000',
         'mode': mode,
-        # 3x-ui 3.6.0 strips xmux from server config.json and emits it into subscription extra.
-        # Keep only H2 keepalive; omit rotation knobs (hMaxReusableSecs/hMaxRequestTimes) due to
-        # macOS FakeDNS/mapDns client re-resolution issues (see README).
-        'xmux': {'hKeepAlivePeriod': 10},
+        # 3x-ui 3.6.0 strips xmux from server config.json and emits it into subscriptions.
+        'xmux': xmux,
     }
 
 
@@ -457,7 +458,14 @@ def make_cdn_inbound(state):
         'network': 'xhttp',
         'security': 'none',
         'externalProxy': [],
-        'xhttpSettings': make_xhttp_settings(state['cdn_xhttp_path'], mode='packet-up', host=cdn_domain),
+        # Rotate CDN H2 connections before edge keepalive_requests limits (e.g. nginx 1000)
+        # trigger an abrupt GOAWAY on in-flight packet-up requests.
+        'xhttpSettings': make_xhttp_settings(
+            state['cdn_xhttp_path'],
+            mode='packet-up',
+            host=cdn_domain,
+            max_request_times='600-900',
+        ),
     }
     return {
         'remark': 'VLESS XHTTP CDN',

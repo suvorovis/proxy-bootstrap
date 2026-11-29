@@ -143,53 +143,42 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
 7. **Права `/var/www/site` и `umask 0022`:** webroot принадлежит `root:root`
    (`0755`/`0644`), а `remote_main` использует `umask 0022`, чтобы `certbot --webroot`
    создавал читаемые для `www-data` challenge-файлы.
-8. **XHTTP `xmux` — только `hKeepAlivePeriod: 10` (без принудительной ротации):**
-   установщик добавляет `"xmux": {"hKeepAlivePeriod": 10}` в `xhttpSettings` обоих
-   инбаундов (`VLESS XHTTP REALITY` и `VLESS XHTTP CDN`). `3x-ui v3.6.0`
-   автоматически вырезает `xmux` из серверного `config.json` и пробрасывает его в
-   подписки: в параметр `extra` VLESS-ссылок, в `streamSettings.xhttpSettings.xmux`
-   JSON-подписки и в `xhttp-opts.reuse-settings` Clash-подписки.
-   - **Зачем `hKeepAlivePeriod: 10`:** клиент отправляет HTTP/2 `PING` каждые
-     10 секунд, удерживая простаивающие и длинные HTTP/2-соединения живыми за
-     CDN и агрессивным NAT (без keepalive многие CDN закрывают idle-соединения
-     через ~30–120 с).
-   - **Почему ротация (`hMaxReusableSecs`, `hMaxRequestTimes`) и пул
-     (`maxConnections`) временно не включены:** в десктопных клиентах на macOS с
-     ядром Ferrum / Rust Xray (в частности, `incy` Desktop 3.9.x) при включённых
-     `Internal (mapped DNS)` (`198.18.0.1`, FakeDNS `240.0.0.0/4`) и
-     `Capture system DNS` закрепление IP сервера (`endpointPinned=true`) работает
-     только для `VLESS + TCP/RAW + REALITY`. Для `XHTTP + TLS` и `XHTTP + REALITY`
-     в конфиге остаётся домен сервера: при запуске он успевает отрезолвиться до
-     подмены системного DNS, но при каждом последующем переоткрытии H2-соединения
-     резолвится уже через системный `mapDns` в синтетический адрес `240.0.0.x` и
-     падает с `Network is unreachable (os error 51)`.
+8. **XHTTP `xmux` (keepalive для обоих инбаундов и ротация по запросам для CDN):**
+   установщик задаёт `xhttpSettings.xmux` для обоих XHTTP-инбаундов:
+   - `VLESS XHTTP REALITY`: `{"hKeepAlivePeriod": 10}` — только HTTP/2 `PING`
+     каждые 10 секунд (удерживает длинные и простаивающие соединения живыми за
+     NAT; при прямом подключении без CDN нет nginx-лимита запросов на одно
+     H2-соединение);
+   - `VLESS XHTTP CDN`: `{"hKeepAlivePeriod": 10, "hMaxRequestTimes": "600-900"}` —
+     помимо H2 keepalive клиент плавно переводит новые потоки на свежее
+     H2-соединение после 600–900 запросов, не дожидаясь резкого `GOAWAY` от
+     edge-узла CDN на стандартном лимите nginx `keepalive_requests 1000` (в
+     режиме `packet-up` этот лимит достигается быстро и без `hMaxRequestTimes`
+     обрывает параллельные аплоады).
+
+   `3x-ui v3.6.0` автоматически вырезает `xmux` из серверного `config.json` и
+   пробрасывает его в подписки: в параметр `extra` VLESS-ссылок, в
+   `streamSettings.xhttpSettings.xmux` JSON-подписки и в `xhttp-opts.reuse-settings`
+   Clash-подписки.
+   - **Почему не задаются `hMaxReusableSecs` и `maxConnections`:** `hKeepAlivePeriod: 10`
+     уже удерживает H2-соединение живым без принудительной ротации по времени, а
+     фиксированный пул `maxConnections` без надобности плодит лишние TLS-рукопожатия.
    - **Важно при ручном редактировании в Web UI 3x-ui v3.6.0:** форма инбаунда
      подставляет дефолты Zod (`maxConcurrency: "16-32"`, `hMaxRequestTimes: "600-900"`,
-     `hMaxReusableSecs: "1800-3000"`) на отсутствующие поля `xmux`. Если
-     редактировать такой инбаунд через UI и нажать **Save**, очистите поля
-     ротации в секции `xmux` (оставив только `hKeepAlivePeriod: 10`), иначе
-     ротация включится обратно.
-   - **Как вернуться к ротации позже:** когда закрепление IP сервера для XHTTP
-     будет исправлено в клиенте — либо если адрес прокси задан как IP или
-     зафиксирован в `/etc/hosts` — в `xhttpSettings.xmux` можно вернуть ротацию.
-     Пример для CDN с коротким таймаутом (для прямого соединения без CDN вместо
-     `"30"` обычно используют `"1800-3000"`; строковый формат `"3"` нужен, чтобы
-     значение также попадало в Clash-подписку 3x-ui v3.6.0):
-     ```json
-     {
-       "maxConnections": "3",
-       "cMaxReuseTimes": "0",
-       "hMaxRequestTimes": "600-900",
-       "hMaxReusableSecs": "30",
-       "hKeepAlivePeriod": 10
-     }
-     ```
-   - **Замечание по DNS на macOS:** переключение системного DNS на `1.1.1.1`/`8.8.8.8`
-     с байпасом этих IP мимо TUN обходит баг ротации, но отправляет системные
-     DNS-запросы открытым UDP:53 мимо туннеля. Чтобы оставить `Internal (mapped DNS)`
-     + `Capture system DNS` без утечки DNS и защититься даже от редких внешних
-     обрывов (сон ноутбука, смена Wi-Fi, `GOAWAY` от CDN), достаточно закрепить
-     IP домена прокси в `/etc/hosts`.
+     `hMaxReusableSecs: "1800-3000"`) на отсутствующие поля `xmux`. При сохранении
+     инбаунда через UI очищайте лишние поля в секции `xmux`, если не хотите
+     включить их случайно.
+   - **Особенность macOS-клиентов с `mapDns` / FakeDNS (`incy` Desktop 3.9.x):**
+     при включённых `Internal (mapped DNS)` (`198.18.0.1`, пул `240.0.0.0/4`) и
+     `Capture system DNS` закрепление IP сервера (`endpointPinned=true`) работает
+     только для `VLESS + TCP/RAW + REALITY`. Для `XHTTP + TLS` и `XHTTP + REALITY`
+     при каждом переоткрытии H2-соединения (по `hMaxRequestTimes`, по `GOAWAY`
+     от CDN или после сна) клиент заново резолвит домен через системный `mapDns`,
+     получает `240.0.0.x` вместо реального IP и падает с `Network is unreachable
+     (os error 51)`. Переключение системного DNS на `1.1.1.1`/`8.8.8.8` с байпасом
+     мимо TUN обходит падение, но отправляет системные DNS-запросы открытым UDP:53
+     мимо туннеля. Чтобы сохранить `Internal (mapped DNS)` + `Capture system DNS`
+     без утечки DNS, закрепите IP доменов прокси в `/etc/hosts` на macOS.
 
 ## Необязательный исходящий SOCKS5-прокси (fail-closed)
 
@@ -275,7 +264,8 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
          "scMaxEachPostBytes": "8192",
          "serverMaxHeaderBytes": 65536,
          "xmux": {
-           "hKeepAlivePeriod": 10
+           "hKeepAlivePeriod": 10,
+           "hMaxRequestTimes": "600-900"
          }
        }
        ```
