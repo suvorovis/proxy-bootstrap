@@ -89,7 +89,7 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
 5. **3x-ui v3.6.0 + XHTTP/REALITY:**
    - скачивание релиза с проверкой закреплённого SHA-256 (`amd64`/`arm64`), установка `/usr/bin/x-ui`;
    - генерация новых X25519-ключей REALITY, пары VLESS encryption (`mlkem768x25519plus.native`, `600s` / `0rtt`), UUID, `shortId`, `xhttp_path` (`/api/<hex>`) и скрытых путей панели и подписок;
-   - создание inbound `VLESS XHTTP REALITY` на `:443`: `network: xhttp` (`mode: auto`), `security: reality`, `target: 127.0.0.1:8443`, `serverNames: [<domain>]`, `sniffing: ["http", "tls", "quic"]`, `Client.tgId: 0` (int64), `shareAddrStrategy: custom`;
+   - создание inbound `VLESS XHTTP REALITY` на `:443`: `network: xhttp` (`mode: auto`, `xmux: {"hKeepAlivePeriod": 10}`), `security: reality`, `target: 127.0.0.1:8443`, `serverNames: [<domain>]`, `sniffing: ["http", "tls", "quic"]`, `Client.tgId: 0` (int64), `shareAddrStrategy: custom`;
    - регистрация заготовки SOCKS5 outbound `upstream-proxy` с включённым правилом `YouTube → direct` и выключенным `tcp,udp → upstream-proxy`.
 6. **Сеть и безопасный SSH-переход:** включение BBR+fq, 10-минутный таймер отката, таблица `inet proxy_bootstrap` в `nftables` (открыты только `80`, `443` и SSH), независимая проверка SSH по ключу, закрытие root/паролей и старого порта, повторная проверка, запуск `fail2ban` и отключение отката.
 7. **Сквозная самопроверка:** проверка API 3x-ui, подписки (`Host: <domain>`), синтаксиса Xray, HTTPS-ответов `200` через `:443` для сайта, панели, обычной и JSON-подписки, а также реальный HTTPS-запрос (`https://example.com`) через временный локальный Xray-клиент `VLESS/XHTTP/REALITY`.
@@ -143,6 +143,53 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
 7. **Права `/var/www/site` и `umask 0022`:** webroot принадлежит `root:root`
    (`0755`/`0644`), а `remote_main` использует `umask 0022`, чтобы `certbot --webroot`
    создавал читаемые для `www-data` challenge-файлы.
+8. **XHTTP `xmux` — только `hKeepAlivePeriod: 10` (без принудительной ротации):**
+   установщик добавляет `"xmux": {"hKeepAlivePeriod": 10}` в `xhttpSettings` обоих
+   инбаундов (`VLESS XHTTP REALITY` и `VLESS XHTTP CDN`). `3x-ui v3.6.0`
+   автоматически вырезает `xmux` из серверного `config.json` и пробрасывает его в
+   подписки: в параметр `extra` VLESS-ссылок, в `streamSettings.xhttpSettings.xmux`
+   JSON-подписки и в `xhttp-opts.reuse-settings` Clash-подписки.
+   - **Зачем `hKeepAlivePeriod: 10`:** клиент отправляет HTTP/2 `PING` каждые
+     10 секунд, удерживая простаивающие и длинные HTTP/2-соединения живыми за
+     CDN и агрессивным NAT (без keepalive многие CDN закрывают idle-соединения
+     через ~30–120 с).
+   - **Почему ротация (`hMaxReusableSecs`, `hMaxRequestTimes`) и пул
+     (`maxConnections`) временно не включены:** в десктопных клиентах на macOS с
+     ядром Ferrum / Rust Xray (в частности, `incy` Desktop 3.9.x) при включённых
+     `Internal (mapped DNS)` (`198.18.0.1`, FakeDNS `240.0.0.0/4`) и
+     `Capture system DNS` закрепление IP сервера (`endpointPinned=true`) работает
+     только для `VLESS + TCP/RAW + REALITY`. Для `XHTTP + TLS` и `XHTTP + REALITY`
+     в конфиге остаётся домен сервера: при запуске он успевает отрезолвиться до
+     подмены системного DNS, но при каждом последующем переоткрытии H2-соединения
+     резолвится уже через системный `mapDns` в синтетический адрес `240.0.0.x` и
+     падает с `Network is unreachable (os error 51)`.
+   - **Важно при ручном редактировании в Web UI 3x-ui v3.6.0:** форма инбаунда
+     подставляет дефолты Zod (`maxConcurrency: "16-32"`, `hMaxRequestTimes: "600-900"`,
+     `hMaxReusableSecs: "1800-3000"`) на отсутствующие поля `xmux`. Если
+     редактировать такой инбаунд через UI и нажать **Save**, очистите поля
+     ротации в секции `xmux` (оставив только `hKeepAlivePeriod: 10`), иначе
+     ротация включится обратно.
+   - **Как вернуться к ротации позже:** когда закрепление IP сервера для XHTTP
+     будет исправлено в клиенте — либо если адрес прокси задан как IP или
+     зафиксирован в `/etc/hosts` — в `xhttpSettings.xmux` можно вернуть ротацию.
+     Пример для CDN с коротким таймаутом (для прямого соединения без CDN вместо
+     `"30"` обычно используют `"1800-3000"`; строковый формат `"3"` нужен, чтобы
+     значение также попадало в Clash-подписку 3x-ui v3.6.0):
+     ```json
+     {
+       "maxConnections": "3",
+       "cMaxReuseTimes": "0",
+       "hMaxRequestTimes": "600-900",
+       "hMaxReusableSecs": "30",
+       "hKeepAlivePeriod": 10
+     }
+     ```
+   - **Замечание по DNS на macOS:** переключение системного DNS на `1.1.1.1`/`8.8.8.8`
+     с байпасом этих IP мимо TUN обходит баг ротации, но отправляет системные
+     DNS-запросы открытым UDP:53 мимо туннеля. Чтобы оставить `Internal (mapped DNS)`
+     + `Capture system DNS` без утечки DNS и защититься даже от редких внешних
+     обрывов (сон ноутбука, смена Wi-Fi, `GOAWAY` от CDN), достаточно закрепить
+     IP домена прокси в `/etc/hosts`.
 
 ## Необязательный исходящий SOCKS5-прокси (fail-closed)
 
@@ -226,7 +273,10 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
          "uplinkDataKey": "X-Data",
          "uplinkChunkSize": 4096,
          "scMaxEachPostBytes": "8192",
-         "serverMaxHeaderBytes": 65536
+         "serverMaxHeaderBytes": 65536,
+         "xmux": {
+           "hKeepAlivePeriod": 10
+         }
        }
        ```
        *(метод `GET` в Xray-core разрешён только при `mode: "packet-up"`; при проблемах с заголовками можно заменить `uplinkDataPlacement` на `"cookie"`)*;
@@ -235,7 +285,7 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
        client_header_buffer_size 16k;
        large_client_header_buffers 8 64k;
        ```
-     - `3x-ui v3.6.0` автоматически пробрасывает `uplinkHTTPMethod`, `uplinkDataPlacement`, `uplinkDataKey`, `uplinkChunkSize` и `scMaxEachPostBytes` в параметр `extra` ссылки подписки. Учтите, что передача uplink через заголовки даёт меньшую скорость отдачи из-за лимита размера заголовков и требует современный Xray-клиент.
+     - `3x-ui v3.6.0` автоматически пробрасывает `uplinkHTTPMethod`, `uplinkDataPlacement`, `uplinkDataKey`, `uplinkChunkSize`, `scMaxEachPostBytes` и `xmux` в параметр `extra` ссылки подписки. Учтите, что передача uplink через заголовки даёт меньшую скорость отдачи из-за лимита размера заголовков и требует современный Xray-клиент.
 
 ### Какие ещё CDN подходят
 

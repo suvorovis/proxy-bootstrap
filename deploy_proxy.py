@@ -384,6 +384,10 @@ def make_xhttp_settings(path, mode, host=''):
         'noSSEHeader': False,
         'xPaddingBytes': '100-1000',
         'mode': mode,
+        # 3x-ui 3.6.0 strips xmux from server config.json and emits it into subscription extra.
+        # Keep only H2 keepalive; omit rotation knobs (hMaxReusableSecs/hMaxRequestTimes) due to
+        # macOS FakeDNS/mapDns client re-resolution issues (see README).
+        'xmux': {'hKeepAlivePeriod': 10},
     }
 
 
