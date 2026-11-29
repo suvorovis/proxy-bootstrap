@@ -189,6 +189,7 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
    - **SSL:** включить бесплатный **Let's Encrypt** сертификат (выпустится после появления CNAME);
    - **Allowed HTTP methods:** разрешить **`GET`**, **`POST`**, **`HEAD`** (без `POST` XHTTP `packet-up` вернёт `405`);
    - **Cache → CDN caching:** выключить (`Do not cache`) на весь ресурс или в **Rules** для паттерна `^/cdn/<random>`;
+   - **Custom read timeout:** включить и выставить побольше (например, максимум в UI — **`120s`** вместо дефолтных `30s`), иначе на долгих потоках и паузах ожидания ответа (SSE, AI API и др.) edge-узел будет рвать `GET`-downlink XHTTP по таймауту через 30 секунд (`EOF`/`504`);
    - **WAAP / Bot Protection:** выключить (или добавить bypass для `/cdn/<random>`), чтобы антибот не подмешивал JS-скрипты и cookies;
    - **Redirect HTTP to HTTPS:** оставить выключенным (удобнее для автопродления `certbot renew`).
 5. Подождите 5–15 минут, пока Gcore раскатает конфиг на edge-узлы, и проверьте `https://cdn.example.com/` (`HTTP 200`).
@@ -238,7 +239,7 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
 
 ### Какие ещё CDN подходят
 
-Схема `VLESS + XHTTP (packet-up) + TLS + mlkem768x25519plus` работает с любым CDN, который умеет проксировать `HTTPS` origin без кэширования и буферизации — с `GET`+`POST` напрямую либо только с `GET` через `uplinkHTTPMethod: "GET"` и `uplinkDataPlacement: "header"`/`"cookie"`:
+Схема `VLESS + XHTTP (packet-up) + TLS + mlkem768x25519plus` работает с любым CDN, который умеет проксировать `HTTPS` origin без кэширования и буферизации — с `GET`+`POST` напрямую либо только с `GET` через `uplinkHTTPMethod: "GET"` и `uplinkDataPlacement: "header"`/`"cookie"`. На любом CDN для стабильной работы долгих соединений и стримов (SSE и т. п.) рекомендуется также увеличить origin read timeout (кастомный таймаут чтения с origin) до максимально доступного значения:
 
 **Зарубежные CDN** *(скрывают IP вашей VPS от локального провайдера; не входят в жёсткие мобильные белые списки РФ)*:
 - **Gcore CDN** — есть бесплатный тариф до 1 TB/мес (PAYG сверх лимита), настраивается по шагам выше;
