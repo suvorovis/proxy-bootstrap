@@ -445,7 +445,7 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(server['users'][0]['pass'].startswith('CHANGE_ME_'))
         self.assertNotIn('enabled', placeholder)
 
-    def test_proxy_template_routes_youtube_direct_before_optional_proxy_rules(self):
+    def test_proxy_template_routes_youtube_and_ssh_direct_before_optional_proxy_rules(self):
         original = {'log': {'loglevel': 'warning'},
                     'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}, {'tag': 'blocked', 'protocol': 'blackhole'}],
                     'routing': {'domainStrategy': 'AsIs', 'rules': [
@@ -458,14 +458,16 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(json.dumps(original), saved)
         self.assertEqual(result['outbounds'][:-1], original['outbounds'])
         self.assertEqual(result['outbounds'][-1], placeholder)
-        self.assertEqual(result['routing']['rules'][:-3], original['routing']['rules'])
-        self.assertEqual(result['routing']['rules'][-3], {'type': 'field',
+        self.assertEqual(result['routing']['rules'][:-4], original['routing']['rules'])
+        self.assertEqual(result['routing']['rules'][-4], {'type': 'field',
             'domain': ['domain:youtube.com', 'domain:youtu.be', 'domain:googlevideo.com',
                        'domain:ytimg.com', 'domain:youtube-nocookie.com',
                        'domain:youtubei.googleapis.com', 'domain:youtube.googleapis.com',
                        'domain:youtubeembeddedplayer.googleapis.com', 'domain:ggpht.com',
                        'full:yt3.googleusercontent.com'],
             'outboundTag': 'direct', 'enabled': True})
+        self.assertEqual(result['routing']['rules'][-3], {'type': 'field',
+            'network': 'tcp', 'port': '22', 'outboundTag': 'direct', 'enabled': True})
         self.assertEqual(result['routing']['rules'][-2], {'type': 'field',
             'domain': ['full:replace-me.invalid'], 'outboundTag': 'direct', 'enabled': False})
         self.assertEqual(result['routing']['rules'][-1], {'type': 'field', 'network': 'tcp,udp',
@@ -476,7 +478,7 @@ class DeployTests(unittest.TestCase):
 
     def test_proxy_setup_notice_distinguishes_disabled_direct_and_proxy_failure(self):
         notice = self.module.proxy_setup_notice()
-        for term in ['upstream-proxy', 'IP', 'port', 'username', 'password', 'Routing', 'disabled', 'direct', 'fails', 'replace-me.invalid']:
+        for term in ['upstream-proxy', 'IP', 'port', 'username', 'password', 'Routing', 'disabled', 'direct', 'fails', 'replace-me.invalid', 'TCP 22', 'SSH']:
             self.assertIn(term, notice)
 
     def test_archive_rejects_traversal_and_links(self):

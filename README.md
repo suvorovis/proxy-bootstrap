@@ -90,7 +90,7 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
    - скачивание релиза с проверкой закреплённого SHA-256 (`amd64`/`arm64`), установка `/usr/bin/x-ui`;
    - генерация новых X25519-ключей REALITY, пары VLESS encryption (`mlkem768x25519plus.native`, `600s` / `0rtt`), UUID, `shortId`, `xhttp_path` (`/api/<hex>`) и скрытых путей панели и подписок;
    - создание inbound `VLESS XHTTP REALITY` на `:443`: `network: xhttp` (`mode: auto`, `xmux: {"hKeepAlivePeriod": 10}`), `security: reality`, `target: 127.0.0.1:8443`, `serverNames: [<domain>]`, `sniffing: ["http", "tls", "quic"]`, `Client.tgId: 0` (int64), `shareAddrStrategy: custom`;
-   - регистрация заготовки SOCKS5 outbound `upstream-proxy` с включённым правилом `YouTube → direct` и выключенным `tcp,udp → upstream-proxy`.
+   - регистрация заготовки SOCKS5 outbound `upstream-proxy`: правила `YouTube → direct` и `TCP 22 (SSH) → direct` включены, правило `tcp,udp → upstream-proxy` выключено.
 6. **Сеть и безопасный SSH-переход:** включение BBR+fq, 10-минутный таймер отката, таблица `inet proxy_bootstrap` в `nftables` (открыты только `80`, `443` и SSH), независимая проверка SSH по ключу, закрытие root/паролей и старого порта, повторная проверка, запуск `fail2ban` и отключение отката.
 7. **Сквозная самопроверка:** проверка API 3x-ui, подписки (`Host: <domain>`), синтаксиса Xray, HTTPS-ответов `200` через `:443` для сайта, панели, обычной и JSON-подписки, а также реальный HTTPS-запрос (`https://example.com`) через временный локальный Xray-клиент `VLESS/XHTTP/REALITY`.
 
@@ -186,7 +186,7 @@ VLESS слушает TCP `443`, ACME/редирект — TCP `80`. Порты S
 TEST-NET IP (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) и `CHANGE_ME_`
 credentials, а правило `tcp,udp → upstream-proxy` изначально выключено.
 
-Чтобы перевести весь трафик (кроме YouTube) строго на один фиксированный прокси
+Чтобы перевести весь трафик (кроме YouTube и исходящего SSH по TCP `22`) строго на один фиксированный прокси
 без fallback на `direct`:
 
 1. В **Xray Settings → Outbounds → `upstream-proxy`** подставьте реальные IP,
@@ -194,10 +194,18 @@ credentials, а правило `tcp,udp → upstream-proxy` изначально
 2. В **Xray Settings → Routing** включите правило `tcp,udp → upstream-proxy` и
    примените конфиг.
 3. Правило YouTube (`youtube.com`, `youtu.be`, `googlevideo.com`, `ytimg.com` и др. → `direct`)
-   уже включено выше правила прокси. Если прокси упадёт — YouTube продолжит
-   работать напрямую, а остальной трафик остановится (в `direct` не утечёт).
-4. При необходимости добавьте дополнительные direct-домены в заготовку
+   уже включено выше правила прокси.
+4. Правило исходящего SSH (`network: tcp`, `port: 22` → `direct`) также включено
+   выше правила прокси, чтобы `git` и SSH работали напрямую, если upstream
+   SOCKS5-прокси блокирует исходящий порт `22`. Правила блокировки приватных
+   адресов (`geoip:private`) и BitTorrent остаются выше и сохраняют приоритет;
+   при необходимости правило можно отключить в UI.
+5. При необходимости добавьте дополнительные direct-домены в заготовку
    `full:replace-me.invalid → direct` (выше правила прокси) и включите её.
+
+Если прокси упадёт — напрямую продолжат работать только явно включённые
+`direct`-правила выше него (YouTube, TCP `22` и ваши direct-домены), а весь
+остальной трафик остановится (в `direct` не утечёт).
 
 ## Настройка CDN-профиля (`--cdn-domain`)
 
@@ -328,4 +336,5 @@ docker run --rm --dns 1.1.1.1 --dns 8.8.8.8 --cap-add NET_ADMIN \
 nginx self-steal с ECDSA-сертификатом `<3500B`, создание второго клиента через
 `panel/api/clients/add` (`tgId: 0`), HTTPS `200` через `:443` для сайта/панели/подписок,
 реальный HTTPS через `VLESS + XHTTP + REALITY + mlkem768x25519plus`, fail-closed
-SOCKS5 для TCP/UDP и исключение YouTube → `direct`.
+SOCKS5 для TCP/UDP, исключение YouTube → `direct` и наличие правила
+`TCP 22 (SSH) → direct` в шаблоне и runtime-конфиге.

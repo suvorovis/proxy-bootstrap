@@ -104,14 +104,20 @@ try:
     api.login(state)
     with sqlite3.connect(m.DB_PATH) as database:
         stored = json.loads(database.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig'").fetchone()[0])
-    assert stored['routing']['rules'][-1]['enabled'] is False
-    assert stored['routing']['rules'][-2]['enabled'] is False
+    stored_youtube_rule, stored_ssh_rule, stored_direct_domain_rule, stored_proxy_rule = stored['routing']['rules'][-4:]
+    assert stored_proxy_rule['enabled'] is False
+    assert stored_direct_domain_rule['enabled'] is False
+    assert stored_ssh_rule == {'type': 'field', 'network': 'tcp', 'port': '22',
+                               'outboundTag': 'direct', 'enabled': True}
+    assert stored_youtube_rule['enabled'] is True
     runtime = api.request('panel/api/server/getConfigJson')
     assert runtime['outbounds'][0]['tag'] == 'direct'
     assert not any(rule.get('outboundTag') == m.UPSTREAM_PROXY_TAG for rule in runtime['routing']['rules'])
     assert any(rule.get('outboundTag') == 'direct' and 'domain:googlevideo.com' in rule.get('domain', [])
                for rule in runtime['routing']['rules'])
-    print('PASS: SOCKS placeholder and disabled domain/proxy rules are stored; runtime keeps direct')
+    assert any(rule.get('outboundTag') == 'direct' and rule.get('network') == 'tcp' and rule.get('port') == '22'
+               for rule in runtime['routing']['rules'])
+    print('PASS: SOCKS placeholder, enabled YouTube/SSH direct rules, and disabled domain/proxy rules are stored; runtime keeps direct')
 
     vless_link = m.verify_deployment(state, insecure_tls=True)
     assert vless_link.startswith(f"vless://{state['client_id']}@{domain}:443?")
@@ -209,8 +215,7 @@ try:
                 api.request('panel/api/xray/update', {'xraySetting': json.dumps(template)}, form=True)
 
             template = copy.deepcopy(pending_template)
-            proxy_rule = template['routing']['rules'][-1]
-            direct_domain_rule = template['routing']['rules'][-2]
+            youtube_rule, _ssh_rule, direct_domain_rule, proxy_rule = template['routing']['rules'][-4:]
             proxy = next(o for o in template['outbounds'] if o['tag'] == m.UPSTREAM_PROXY_TAG)
             proxy['settings']['servers'][0].update(address='127.0.0.1', port=10809)
             credentials = proxy['settings']['servers'][0]['users'][0]
@@ -243,7 +248,6 @@ try:
                     assert direct.returncode == 0
                     print('PASS: unavailable enabled proxy blocks TCP/UDP despite healthy direct connectivity')
 
-                    youtube_rule = template['routing']['rules'][-3]
                     youtube_image = 'https://i.ytimg.com/vi/jNQXAC9IVRw/hqdefault.jpg'
                     assert request_https(youtube_image).returncode == 0
                     youtube_rule['enabled'] = False

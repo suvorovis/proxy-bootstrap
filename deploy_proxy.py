@@ -949,6 +949,8 @@ def add_pending_proxy(template, placeholder):
                              'domain:youtubei.googleapis.com', 'domain:youtube.googleapis.com',
                              'domain:youtubeembeddedplayer.googleapis.com', 'domain:ggpht.com',
                              'full:yt3.googleusercontent.com']})
+    rules.append({'type': 'field', 'network': 'tcp', 'port': '22',
+                  'outboundTag': 'direct', 'enabled': True})
     rules.append({'type': 'field', 'domain': ['full:replace-me.invalid'],
                   'outboundTag': 'direct', 'enabled': False})
     rules.append({'type': 'field', 'network': 'tcp,udp',
@@ -971,10 +973,10 @@ New installations contain RANDOM DEMO IP, port, username and password; replace A
 Its TCP/UDP rule is initially disabled in Xray Settings > Routing; direct is allowed while this rule is disabled.
 After entering real proxy details, enable the tcp,udp -> upstream-proxy rule and save/apply.
 When that rule is enabled and the proxy fails, matching traffic stops; it does not fall back to direct.
-YouTube domains have an enabled direct rule ABOVE the proxy rule, including video and image hosts.
+YouTube domains (including video and image hosts) and outbound SSH (TCP 22) have enabled direct rules ABOVE the proxy rule.
 Optional direct domains: replace full:replace-me.invalid in the disabled domain rule ABOVE the proxy rule, then enable it and save/apply.
 Use full:example.org for one hostname or domain:example.org for the domain and its subdomains. Never leave an enabled direct-domain rule without domain conditions.
-Only explicitly allowed domains use direct while the proxy rule is enabled. Existing private-address/BitTorrent block rules still take precedence.
+Only explicitly enabled direct rules bypass upstream-proxy while the proxy rule is enabled. Existing private-address/BitTorrent block rules still take precedence.
 Re-running the installer does not reset existing proxy details or rule switches.'''
 
 
